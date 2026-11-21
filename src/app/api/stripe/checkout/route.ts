@@ -104,6 +104,9 @@ export async function GET(req: Request) {
       client_reference_id: userId,
       customer_email: user.email || undefined,
       metadata: { 
+        // The account row, not the session hash: a re-login rotates clerkId, and
+        // the webhook must still land on the account the app also reads.
+        userId: user.id,
         tier,
         ...stripeAttributionMetadata(attribution),
         ...(affiliateCode && { affiliate_code: affiliateCode }) 
@@ -166,6 +169,9 @@ export async function POST(req: Request) {
       client_reference_id: userId,
       customer_email: user.email || undefined,
       metadata: { 
+        // The account row, not the session hash: a re-login rotates clerkId, and
+        // the webhook must still land on the account the app also reads.
+        userId: user.id,
         tier,
         ...stripeAttributionMetadata(attribution),
         ...(affiliateCode && { affiliate_code: affiliateCode }) 

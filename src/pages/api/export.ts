@@ -9,6 +9,7 @@ import util from 'util';
 import prisma from '@/lib/prisma';
 import { enqueueExport, EXPORT_QUEUE_CAPACITY } from '@/lib/exportQueue';
 import { createHash, randomUUID } from 'crypto';
+import { resolveAccountUser } from '@/lib/accountAuth';
 
 const execFileAsync = util.promisify(execFile);
 
@@ -256,30 +257,45 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       }
     }
 
+    // A signed-in app user is charged and gated as their account, so the plan
+    // they bought on the website applies here and a purchase made here applies
+    // on the website. Install and browser identities below are the fallback for
+    // customers who have not signed in.
+    let user = await resolveAccountUser(req.headers.authorization);
+
     // Identify each browser separately, while allowing a signed-in customer to
     // receive the benefits attached to their actual account. The former shared
     // "local-user" record made every visitor consume the same free allowance
     // and also prevented paid plans from taking effect at export time.
     // Only accept identity cookies we issued ourselves: an arbitrary client
     // value is never used as a database key, and identifiers are stored hashed.
-    const sessionCookie = req.cookies.nexus_session_id;
-    const guestCookie = req.cookies.nexus_export_guest_id;
-    const validSession = Boolean(sessionCookie && UUID_RE.test(sessionCookie));
-    const validGuest = Boolean(guestCookie && guestCookie.startsWith('guest:') && UUID_RE.test(guestCookie.slice(6)));
-    const identity: string = validSession && sessionCookie
-      ? sessionCookie
-      : validGuest && guestCookie
-        ? guestCookie
-        : `guest:${randomUUID()}`;
-    if (identity !== guestCookie) {
-      res.setHeader('Set-Cookie', `nexus_export_guest_id=${encodeURIComponent(identity)}; Path=/; Max-Age=31536000; SameSite=Lax; Secure`);
+    if (!user) {
+      const sessionCookie = req.cookies.nexus_session_id;
+      const guestCookie = req.cookies.nexus_export_guest_id;
+      const validSession = Boolean(sessionCookie && UUID_RE.test(sessionCookie));
+      const validGuest = Boolean(guestCookie && guestCookie.startsWith('guest:') && UUID_RE.test(guestCookie.slice(6)));
+      // Native clients have no cookie jar, so they send a persisted identifier of
+      // their own. Without it every mobile export minted a new guest record and the
+      // free monthly allowance could never be consumed.
+      const headerIdentity = req.headers['x-nexuscut-identity'];
+      const validHeaderIdentity = typeof headerIdentity === 'string' && UUID_RE.test(headerIdentity);
+      const identity: string = validSession && sessionCookie
+        ? sessionCookie
+        : validHeaderIdentity && headerIdentity
+          ? (headerIdentity as string)
+          : validGuest && guestCookie
+          ? guestCookie
+          : `guest:${randomUUID()}`;
+      if (identity !== guestCookie) {
+        res.setHeader('Set-Cookie', `nexus_export_guest_id=${encodeURIComponent(identity)}; Path=/; Max-Age=31536000; SameSite=Lax; Secure`);
+      }
+      const userId = hashIdentifier(identity);
+      user = await prisma.user.upsert({
+        where: { clerkId: userId },
+        update: {},
+        create: { clerkId: userId },
+      });
     }
-    const userId = hashIdentifier(identity);
-    let user = await prisma.user.upsert({
-      where: { clerkId: userId },
-      update: {},
-      create: { clerkId: userId },
-    });
 
     // Free allowances are monthly calendar periods in UTC, matching the
     // pricing page. Reset lazily on the first export request of a new month.
@@ -473,6 +489,27 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const statusPath = path.join(tempDir, `status_${id}.json`);
     fs.writeFileSync(statusPath, JSON.stringify({ status: 'queued', progress: 0 }));
     
+    // Removes every temp artifact this job created, whether it succeeded or failed.
+    const cleanupTempFiles = () => {
+      const targets: Array<string | null | undefined> = [
+        outputPath,
+        srtPath,
+        bgmPath,
+        ttsPath,
+        brandLogoPath,
+        path.join(tempDir, `ffmpeg-error-pass1_${id}.log`),
+        path.join(tempDir, `ffmpeg-error-pass2_${id}.log`),
+        ...mainVideoPaths,
+        ...uploadedAudioPaths,
+        ...brollPaths.map((b) => b.path),
+      ];
+      for (const target of targets) {
+        if (!target) continue;
+        try { fs.unlinkSync(target); } catch {}
+      }
+      try { fs.rmSync(fontDir, { recursive: true, force: true }); } catch {}
+    };
+
     const runExport = async () => {
       try {
         fs.writeFileSync(statusPath, JSON.stringify({ status: 'processing', stage: 'Preparing render', progress: 0 }));
@@ -977,6 +1014,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       mainVideoPaths.forEach(p => { try { fs.unlinkSync(p); } catch {} });
       uploadedAudioPaths.forEach(p => { try { fs.unlinkSync(p); } catch {} });
       try { fs.unlinkSync(srtPath); } catch {}
+      try { fs.unlinkSync(bgmPath); } catch {}
+      try { fs.unlinkSync(ttsPath); } catch {}
+      brollPaths.forEach(b => { try { fs.unlinkSync(b.path); } catch {} });
       if (brandLogoPath) { try { fs.unlinkSync(brandLogoPath); } catch {} }
       try { fs.rmSync(fontDir, { recursive: true, force: true }); } catch {}
     } catch {}
@@ -986,6 +1026,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     
       } catch (backgroundError: unknown) {
         console.error('Background Export error:', backgroundError);
+        cleanupTempFiles();
         fs.writeFileSync(statusPath, JSON.stringify({ status: 'error', error: errorMessage(backgroundError) }));
       }
     };

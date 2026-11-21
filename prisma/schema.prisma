@@ -21,10 +21,20 @@ model NexusCutMigration {
 model User {
   id                   String               @id @default(uuid())
   clerkId              String               @unique
+  /// Supabase identity of the person using the mobile app; joins it to this
+  /// account so one subscription covers both the app and the website.
+  supabaseUserId       String?              @unique
   email                String?              @unique
   passwordHash         String?
   isPro                Boolean              @default(false)
   planTier             String               @default("free")
+  // Which channel currently owns this account's paid access: 'stripe' (web)
+  // or 'revenuecat' (mobile store). Null on free accounts and legacy rows.
+  billingSource        String?
+  // When the entitlement that is granted above ends. Used to reject webhook
+  // events that arrive out of order, so a retried expiry cannot revoke a
+  // newer renewal.
+  proExpiresAt         DateTime?
   exportCount          Int                  @default(0)
   exportPeriodStart    DateTime?
   stripeCustomerId     String?

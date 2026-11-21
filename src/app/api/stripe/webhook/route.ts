@@ -2,6 +2,12 @@ import { NextResponse } from 'next/server';
 import Stripe from 'stripe';
 import prisma from '@/lib/prisma';
 import { sendMetaConversion } from '@/lib/metaConversions';
+import {
+  decideGrant,
+  decideRevoke,
+  subscriptionPeriodEnd,
+  type EntitlementState,
+} from '@/lib/proEntitlement';
 
 const getStripe = () => {
   if (!process.env.STRIPE_SECRET_KEY) {
@@ -22,6 +28,54 @@ function tierFromSubscription(subscription: Stripe.Subscription) {
 
 function subscriptionHasPaidAccess(subscription: Stripe.Subscription) {
   return subscription.status === 'active' || subscription.status === 'trialing';
+}
+
+function entitlementState(user: { billingSource: string | null; proExpiresAt: Date | null }): EntitlementState {
+  return { billingSource: user.billingSource, proExpiresAt: user.proExpiresAt };
+}
+
+/**
+ * Paid access this channel grants, subject to the shared channel rules.
+ *
+ * Stripe and the Play store both sell the same plan against one account, so a
+ * change on one side may not silently overwrite the other side's view. The
+ * channel that granted access most recently owns it; a stale period end loses
+ * to a newer one.
+ */
+async function applyStripeGrant(
+  user: { id: string; billingSource: string | null; proExpiresAt: Date | null },
+  tier: string,
+  expiresAt: Date | null
+): Promise<string> {
+  const decision = decideGrant(entitlementState(user), 'stripe', expiresAt);
+  if (!decision.apply) return decision.reason;
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      isPro: true,
+      planTier: tier,
+      billingSource: 'stripe',
+      // A checkout event carries no period end; keep the one we already know
+      // rather than erasing it and losing the stale-event protection.
+      ...(expiresAt ? { proExpiresAt: expiresAt } : {}),
+    },
+  });
+  return decision.reason;
+}
+
+async function applyStripeRevoke(
+  user: { id: string; billingSource: string | null; proExpiresAt: Date | null },
+  expiresAt: Date | null = null
+): Promise<string> {
+  const decision = decideRevoke(entitlementState(user), 'stripe', expiresAt);
+  if (!decision.apply) return decision.reason;
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { isPro: false, planTier: 'free', billingSource: null, proExpiresAt: null },
+  });
+  return decision.reason;
 }
 
 function invoiceHasNexusCutPrice(invoice: Stripe.Invoice) {
@@ -116,6 +170,11 @@ export async function POST(req: Request) {
     if (event.type === 'checkout.session.completed') {
       const session = event.data.object as Stripe.Checkout.Session;
       const clerkId = session.client_reference_id;
+      // The account id wins when present: it is stable across a re-login that
+      // rotates clerkId, and it is the same row the mobile app resolves.
+      const account = session.metadata?.userId
+        ? await prisma.user.findUnique({ where: { id: session.metadata.userId } })
+        : null;
       const stripeCustomerId = typeof session.customer === 'string' ? session.customer : session.customer?.id;
       // Checkouts created before Creator/Pro existed were the original $12
       // subscription, so treat any missing tier as Creator rather than
@@ -127,9 +186,9 @@ export async function POST(req: Request) {
       const customerEmail = session.customer_details?.email || session.customer_email;
 
       if (clerkId) {
-        let user;
+        let user = account;
 
-        if (customerEmail) {
+        if (!user && customerEmail) {
           // Look for an existing user with this email
           user = await prisma.user.findUnique({
             where: { email: customerEmail }
@@ -175,7 +234,7 @@ export async function POST(req: Request) {
               });
             }
           }
-        } else {
+        } else if (!user) {
           // Fallback if Stripe didn't capture email
           user = await prisma.user.upsert({
             where: { clerkId },
@@ -213,10 +272,13 @@ export async function POST(req: Request) {
         } else {
           // This is a subscription purchase
           user = await prisma.user.update({
-            where: { clerkId },
+            where: { id: user.id },
             data: { 
               isPro: true,
               planTier: tier,
+              // Web now owns this account's paid access, so a mobile refund
+              // cannot cancel what was bought here.
+              billingSource: 'stripe',
               ...((tier === 'pro' || tier === 'agency') && { trialStartedAt: new Date() }),
               ...(session.metadata?.visitor_id && { attributionVisitorId: session.metadata.visitor_id }),
               ...(session.metadata?.utm_source && { attributionSource: session.metadata.utm_source }),
@@ -313,27 +375,35 @@ export async function POST(req: Request) {
       const stripeCustomerId = typeof subscription.customer === 'string' ? subscription.customer : subscription.customer?.id;
 
       if (stripeCustomerId) {
-        await prisma.user.updateMany({
+        const users = await prisma.user.findMany({
           where: { stripeCustomerId },
-          data: subscriptionHasPaidAccess(subscription)
-            ? { isPro: true, planTier: tierFromSubscription(subscription) }
-            : { isPro: false, planTier: 'free' },
+          select: { id: true, billingSource: true, proExpiresAt: true },
         });
+        for (const user of users) {
+          // Shared channel rules: a plan owned by the store is left alone, and
+          // an out-of-order period end cannot rewind a newer one.
+          const outcome = subscriptionHasPaidAccess(subscription)
+            ? await applyStripeGrant(user, tierFromSubscription(subscription), subscriptionPeriodEnd(subscription))
+            : await applyStripeRevoke(user, subscriptionPeriodEnd(subscription));
+          console.log(`Stripe ${event.type} for ${user.id}: ${outcome}`);
+        }
       }
     } else if (event.type === 'customer.subscription.deleted') {
       const subscription = event.data.object as Stripe.Subscription;
       const stripeCustomerId = typeof subscription.customer === 'string' ? subscription.customer : subscription.customer?.id;
 
       if (stripeCustomerId) {
-        const user = await prisma.user.findFirst({
-          where: { stripeCustomerId }
+        const users = await prisma.user.findMany({
+          where: { stripeCustomerId },
+          select: { id: true, billingSource: true, proExpiresAt: true },
         });
 
-        if (user) {
-          await prisma.user.update({
-            where: { id: user.id },
-            data: { isPro: false, planTier: 'free' }
-          });
+        for (const user of users) {
+          // A cancellation is the owner speaking: when this account's paid plan
+          // came from Stripe, it ends here and on the app too. A plan currently
+          // owned by the store is not revoked by a stale web subscription.
+          const outcome = await applyStripeRevoke(user);
+          console.log(`Stripe subscription.deleted for ${user.id}: ${outcome}`);
 
           // Mark any pending referrals as cancelled
           await prisma.referral.updateMany({
