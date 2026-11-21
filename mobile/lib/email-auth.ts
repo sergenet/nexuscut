@@ -12,6 +12,10 @@ import { supabase } from './supabase';
  *
  * Requires, once, in the Supabase dashboard (Authentication -> URL Configuration):
  *   - add the redirect URL `nexuscut://auth` so the emailed link can open the app
+ *   - set the Site URL to `https://nexuscut.io/auth/app`. Until the scheme is on
+ *     the allow-list, and on any device that ignores a custom scheme (Gmail's
+ *     in-app browser, a desktop), Supabase redirects here instead, and that page
+ *     forwards the session to `nexuscut://auth`
  *   - optionally add `{{ .Token }}` to the Magic Link email template so the email
  *     also shows a 6-digit code for people whose mail app blocks app links
  */
