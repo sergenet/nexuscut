@@ -1,7 +1,9 @@
-import { View, Text, StyleSheet, TouchableOpacity, Switch, ScrollView } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, Switch, ScrollView, Alert, Linking } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { supabase } from '../lib/supabase';
+import { fetchExportAllowance, apiBase } from '../lib/export-allowance';
+import { manageStoreSubscription } from '../lib/revenuecat';
 import { useState, useEffect } from 'react';
 import type { ComponentProps } from 'react';
 
@@ -29,6 +31,7 @@ export default function Settings() {
   const [isDarkMode, setIsDarkMode] = useState(true);
   const [highQualityExport, setHighQualityExport] = useState(true);
   const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   useEffect(() => {
     supabase.auth.getUser().then(({ data: { user } }) => {
@@ -36,7 +39,61 @@ export default function Settings() {
     });
   }, []);
 
+  const performDeleteAccount = async () => {
+    if (isDeleting) return;
+    setIsDeleting(true);
+    try {
+      // Backed by the SECURITY DEFINER function in supabase/delete-account.sql,
+      // which can only ever delete the caller's own account.
+      const { error } = await supabase.rpc('delete_account');
+      if (error) throw error;
+      await supabase.auth.signOut();
+      Alert.alert('Account deleted', 'Your account and cloud projects have been removed.');
+    } catch (error) {
+      Alert.alert(
+        'Could not delete account',
+        error instanceof Error
+          ? error.message
+          : 'Please email support@nexuscut.io and we will delete it for you.'
+      );
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const handleDeleteAccount = () => {
+    Alert.alert(
+      'Delete account?',
+      'This permanently deletes your account and every project you saved to the cloud. It cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete', style: 'destructive', onPress: performDeleteAccount },
+      ]
+    );
+  };
+
+  /**
+   * Send the customer to wherever their plan can be changed: the store's own
+   * subscription screen for a purchase made here, the website's billing portal
+   * for one bought on nexuscut.io. Only an account with no plan sees the paywall.
+   */
+  const handleManageSubscription = async () => {
+    const allowance = await fetchExportAllowance();
+
+    if (allowance?.isPro && allowance.billingSource === 'revenuecat') {
+      if (await manageStoreSubscription()) return;
+    }
+    if (allowance?.isPro) {
+      await Linking.openURL(`${apiBase() || 'https://nexuscut.io'}/account`);
+      return;
+    }
+    router.push('/paywall');
+  };
+
   const handleLogout = async () => {
+    // Store purchases are tied to the account, so signing out also drops the
+    // store identity back to anonymous. A plan bought while signed in stays on
+    // the account: signing in again on any device brings it back.
     await supabase.auth.signOut();
   };
 
@@ -81,9 +138,16 @@ export default function Settings() {
           <View style={styles.groupCard}>
             <OptionRow icon="person" title="Edit Profile" isToggle={false} />
             <View style={styles.divider} />
-            <OptionRow icon="card" title="Manage Subscription" isToggle={false} onPress={() => router.push('/paywall')} />
+            <OptionRow icon="card" title="Manage Subscription" isToggle={false} onPress={handleManageSubscription} />
             <View style={styles.divider} />
             <OptionRow icon="help-circle" title="Help & Support" isToggle={false} />
+            <View style={styles.divider} />
+            <OptionRow
+              icon="trash"
+              title={isDeleting ? 'Deleting account…' : 'Delete Account'}
+              isToggle={false}
+              onPress={isDeleting ? undefined : handleDeleteAccount}
+            />
           </View>
         </View>
 

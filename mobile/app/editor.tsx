@@ -4,7 +4,7 @@ import { User } from '@supabase/supabase-js';
 import { useEditorStore, MediaItem, Track } from '../store/useEditorStore';
 import { supabase } from '../lib/supabase';
 import { saveMediaToDB, getAllMediaFromDB, deleteMediaFromDB } from '../lib/indexedDB';
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useCallback, useState, useRef, useEffect } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -53,8 +53,11 @@ const initMediaPipe = async () => {
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import { createVideoPlayer, useVideoPlayer, VideoView } from 'expo-video';
-import { useRouter } from 'expo-router';
-import { v4 as uuidv4 } from 'uuid';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { randomId } from '../lib/random-id';
+import { accountHeaders } from '../lib/account';
+import EmailSignIn from '../components/EmailSignIn';
+import { fetchExportAllowance, type ExportAllowance } from '../lib/export-allowance';
 import { Platform } from 'react-native';
 import { File, Paths } from 'expo-file-system';
 import * as MediaLibrary from 'expo-media-library/legacy';
@@ -232,8 +235,7 @@ export default function Editor() {
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [showProjectsModal, setShowProjectsModal] = useState(false);
   const [cloudProjects, setCloudProjects] = useState<CloudProject[]>([]);
-  const [authEmail, setAuthEmail] = useState('');
-  const [authPassword, setAuthPassword] = useState('');
+
   const [isSaving, setIsSaving] = useState(false);
   const exportScale = useRef(new Animated.Value(1)).current;
 
@@ -246,26 +248,6 @@ export default function Editor() {
       setUser(session?.user ?? null);
     });
   }, []);
-
-  const handleAuth = async () => {
-    if (!authEmail || !authPassword) {
-      Alert.alert("Error", "Please enter both an email and a password.");
-      return;
-    }
-
-    const { error } = await supabase.auth.signInWithPassword({ email: authEmail, password: authPassword });
-    if (error) {
-      const { error: signUpError } = await supabase.auth.signUp({ email: authEmail, password: authPassword });
-      if (signUpError) {
-        Alert.alert("Error", signUpError.message);
-      } else {
-        Alert.alert("Success", "Account created! Please check your email to verify your account before logging in.");
-        setShowAuthModal(false);
-      }
-    } else {
-      setShowAuthModal(false);
-    }
-  };
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
@@ -346,6 +328,20 @@ export default function Editor() {
   };
 
   const [showExportSettings, setShowExportSettings] = useState(false);
+  const [allowance, setAllowance] = useState<ExportAllowance | null>(null);
+
+  const refreshAllowance = async () => {
+    const next = await fetchExportAllowance();
+    if (next) setAllowance(next);
+  };
+
+  // Coming back from the paywall (or from signing in) must re-read the plan, or
+  // the sheet keeps showing the cap the customer just paid to lift.
+  useFocusEffect(
+    useCallback(() => {
+      void refreshAllowance();
+    }, [])
+  );
   const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16' | '1:1' | 'custom'>('16:9');
   const exportQuality = '1080p' as const;
   const [customWidth, setCustomWidth] = useState('1080');
@@ -719,7 +715,7 @@ export default function Editor() {
           }
           
           // Update global duration if dropped past the end
-          const newId = uuidv4();
+          const newId = randomId();
           addSegment(trackId, {
             id: newId,
             trackId: trackId,
@@ -915,7 +911,7 @@ export default function Editor() {
       // Create new segment for the right half
       addSegment(seg.trackId, {
         ...seg,
-        id: uuidv4(),
+        id: randomId(),
         start: splitPoint,
         end: splitPoint + rightDuration,
         duration: rightDuration,
@@ -1012,6 +1008,7 @@ export default function Editor() {
 
   const handleExportClick = () => {
     setShowExportSettings(true);
+    void refreshAllowance();
   };
 
   const handleRenderVideo = async () => {
@@ -1079,8 +1076,29 @@ export default function Editor() {
         formData.append('framingMode', 'fill');
 
         setLiveLogs(['Uploading media to the NexusCut renderer…']);
-        const submission = await fetch(`${apiBase}/api/export`, { method: 'POST', body: formData });
-        const submissionData: { jobId?: string; error?: string } = await submission.json();
+        // Signed in: the account pays and is gated. Signed out: this install's
+        // allowance applies.
+        const submission = await fetch(`${apiBase}/api/export`, {
+          method: 'POST',
+          body: formData,
+          headers: await accountHeaders(),
+        });
+        const submissionData: { jobId?: string; error?: string; code?: string } = await submission.json();
+        if (submissionData.code === 'EXPORT_LIMIT') {
+          // Free allowance is spent: this is the upgrade moment, not an error.
+          setExportError(null);
+          setIsExporting(false);
+          setLiveLogs([]);
+          Alert.alert(
+            'Free exports used up',
+            'You have used your 10 free exports this month. Pro includes unlimited 1080p exports and a priority render queue.',
+            [
+              { text: 'Not now', style: 'cancel' },
+              { text: 'See Pro', onPress: () => router.push('/paywall') },
+            ]
+          );
+          return;
+        }
         if (!submission.ok || !submissionData.jobId) throw new Error(submissionData.error || 'The export could not be queued.');
 
         for (let attempt = 0; attempt < 180; attempt += 1) {
@@ -1227,7 +1245,7 @@ export default function Editor() {
       
       words.forEach((w: CaptionWord) => {
         addSegment('text-1', {
-          id: uuidv4(),
+          id: randomId(),
           trackId: 'text-1',
           start: sourceMedia.start + w.start,
           end: sourceMedia.start + w.end,
@@ -1338,7 +1356,7 @@ export default function Editor() {
         }
 
         // Update global duration if dropped past the end
-        const newId = uuidv4();
+        const newId = randomId();
         addSegment(trackId, {
           id: newId,
           trackId: trackId,
@@ -1551,32 +1569,14 @@ export default function Editor() {
         <View style={styles.authModalContainer}>
           <View style={styles.authModal}>
             <View style={styles.authHeader}>
-              <Text style={styles.authTitle}>Login to NexusCut</Text>
+              <Text style={styles.authTitle}>Sign in to NexusCut</Text>
               <TouchableOpacity onPress={() => setShowAuthModal(false)}>
                 <Ionicons name="close" size={24} color="#a1a1aa" />
               </TouchableOpacity>
             </View>
-            <TextInput 
-              style={styles.authInput} 
-              placeholder="Email" 
-              placeholderTextColor="#71717a" 
-              value={authEmail}
-              onChangeText={setAuthEmail}
-              keyboardType="email-address"
-              autoCapitalize="none"
-            />
-            <TextInput 
-              style={styles.authInput} 
-              placeholder="Password" 
-              placeholderTextColor="#71717a"
-              secureTextEntry
-              value={authPassword}
-              onChangeText={setAuthPassword}
-            />
-            <TouchableOpacity style={styles.authSubmitBtn} onPress={handleAuth}>
-              <Text style={styles.authSubmitText}>Sign In / Register</Text>
-            </TouchableOpacity>
-            <Text style={styles.authHint}>If no account exists, we will securely create one for you.</Text>
+            {/* Same account as the website: an emailed code, no separate
+                password. Cloud projects and the plan follow the account. */}
+            <EmailSignIn onSignedIn={() => setShowAuthModal(false)} />
           </View>
         </View>
       )}
@@ -2204,6 +2204,26 @@ export default function Editor() {
           <View style={styles.commandModal}>
             <Text style={styles.commandTitle}>Export Settings</Text>
             <Text style={styles.commandDesc}>Choose your output format before rendering.</Text>
+
+            <View style={styles.allowanceCard}>
+              <Text style={styles.allowanceText}>
+                {allowance === null
+                  ? 'Checking your export allowance...'
+                  : allowance.isPro
+                    ? 'Pro plan \u00b7 unlimited exports \u00b7 up to 1080p'
+                    : `${allowance.remaining} of ${allowance.limit} free exports left this month \u00b7 ${allowance.maxHeight}p max`}
+              </Text>
+              {allowance !== null && !allowance.isPro && (
+                <Text style={styles.allowanceHint}>
+                  1080p, priority rendering and the Brand Kit require Pro.
+                </Text>
+              )}
+              {allowance !== null && !allowance.canExport && (
+                <Text style={styles.allowanceWarning}>
+                  You have used all free exports for this month. Resets {new Date(allowance.resetAt).toLocaleDateString()}.
+                </Text>
+              )}
+            </View>
             
             <Text style={styles.settingLabel}>ASPECT RATIO</Text>
             <View style={styles.optionsRow}>
@@ -2256,7 +2276,7 @@ export default function Editor() {
                 style={[styles.optionBtn, exportQuality === '1080p' && styles.optionBtnActive]} 
                 disabled
               >
-                <Text style={[styles.optionText, exportQuality === '1080p' && styles.optionTextActive]}>1080p (Free)</Text>
+                <Text style={[styles.optionText, exportQuality === '1080p' && styles.optionTextActive]}>{allowance?.isPro ? '1080p' : '720p'} (Free)</Text>
               </TouchableOpacity>
               <View style={styles.optionBtn}>
                 <Text style={styles.optionText}>4K (not available)</Text>
@@ -2267,8 +2287,8 @@ export default function Editor() {
               <TouchableOpacity style={[styles.closeBtn, { flex: 1, backgroundColor: '#3f3f46' }]} onPress={() => setShowExportSettings(false)}>
                 <Text style={[styles.closeBtnText, { color: '#fff' }]}>Cancel</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={[styles.closeBtn, { flex: 1 }]} onPress={handleRenderVideo}>
-                <Text style={styles.closeBtnText}>Render Video</Text>
+              <TouchableOpacity style={[styles.closeBtn, { flex: 1 }]} onPress={allowance !== null && !allowance.canExport ? () => { setShowExportSettings(false); router.push('/paywall'); } : handleRenderVideo}>
+                <Text style={styles.closeBtnText}>{allowance !== null && !allowance.canExport ? 'Upgrade to Pro' : 'Render Video'}</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -2318,6 +2338,30 @@ export default function Editor() {
 }
 
 const styles = StyleSheet.create({
+  allowanceCard: {
+    backgroundColor: '#18181b',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#3f3f46',
+    padding: 12,
+    marginTop: 16,
+  },
+  allowanceText: {
+    color: '#e4e4e7',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  allowanceHint: {
+    color: '#a1a1aa',
+    fontSize: 11,
+    marginTop: 4,
+  },
+  allowanceWarning: {
+    color: '#fbbf24',
+    fontSize: 11,
+    fontWeight: '700',
+    marginTop: 6,
+  },
   container: {
     flex: 1,
     height: '100%',

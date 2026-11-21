@@ -81,10 +81,10 @@ export default function LandingPage() {
           </View>
         </View>
 
-        {/* Social Proof */}
+        {/* Positioning */}
         <View style={styles.socialProof}>
-          <Text style={styles.socialProofTitle}>Trusted by 10,000+ creators</Text>
-          <Text style={styles.socialProofSub}>Over 1M videos edited. Used by podcasters, gamers, coaches, and influencers.</Text>
+          <Text style={styles.socialProofTitle}>Built for the sound-off scroll</Text>
+          <Text style={styles.socialProofSub}>Made for podcasters, gamers, coaches, and anyone cutting one clip that has to land in three seconds.</Text>
         </View>
       </ScrollView>
 
