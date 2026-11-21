@@ -23,33 +23,40 @@ export async function POST(req: Request) {
     const tmpDir = path.join(os.tmpdir(), 'nexuscut_ai');
     await fs.mkdir(tmpDir, { recursive: true });
 
-    const inputPath = path.join(tmpDir, `input_${Date.now()}.mp4`);
-    const outputPath = path.join(tmpDir, `output_${Date.now()}.mp4`);
+    // One stamp for the pair, so input and output always belong to the same job
+    // even when two requests arrive inside the same millisecond.
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const inputPath = path.join(tmpDir, `input_${stamp}.mp4`);
+    const outputPath = path.join(tmpDir, `output_${stamp}.mp4`);
 
-    const arrayBuffer = await videoFile.arrayBuffer();
-    await fs.writeFile(inputPath, Buffer.from(arrayBuffer));
-
-    // The Python script will handle processing the video
-    // We execute the python script in the background
     const pythonScript = path.join(process.cwd(), 'src', 'ai', 'remove_bg.py');
-    await execFileAsync(pythonExecutable, [pythonScript, inputPath, outputPath], {
-      timeout: 5 * 60 * 1000,
-      maxBuffer: 1024 * 1024,
-    });
 
-    const outputBuffer = await fs.readFile(outputPath);
+    try {
+      const arrayBuffer = await videoFile.arrayBuffer();
+      await fs.writeFile(inputPath, Buffer.from(arrayBuffer));
 
-    // Clean up
-    await fs.unlink(inputPath).catch(console.error);
-    await fs.unlink(outputPath).catch(console.error);
+      // The Python script will handle processing the video
+      await execFileAsync(pythonExecutable, [pythonScript, inputPath, outputPath], {
+        timeout: 5 * 60 * 1000,
+        maxBuffer: 1024 * 1024,
+      });
 
-    return new NextResponse(outputBuffer, {
-      status: 200,
-      headers: {
-        'Content-Type': 'video/mp4',
-        'Content-Disposition': 'attachment; filename="removed_bg.mp4"'
-      }
-    });
+      const outputBuffer = await fs.readFile(outputPath);
+
+      return new NextResponse(outputBuffer, {
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Disposition': 'attachment; filename="removed_bg.mp4"'
+        }
+      });
+    } finally {
+      // Always clean up, including when Python exits non-zero, times out, or the
+      // request is aborted mid-render. Without this every failed job left both the
+      // upload and the render behind in os.tmpdir() permanently.
+      await fs.unlink(inputPath).catch(() => {});
+      await fs.unlink(outputPath).catch(() => {});
+    }
 
   } catch (error: unknown) {
     console.error('Smart Tool Error:', error);
