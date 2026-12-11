@@ -1,4 +1,4 @@
-export type ToastKind = 'info' | 'error';
+export type ToastKind = 'info' | 'success' | 'error';
 export type ToastItem = { id: number; message: string; kind: ToastKind };
 
 let items: ToastItem[] = [];
