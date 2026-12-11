@@ -9,6 +9,12 @@ const nextConfig = {
   // `eslint: { ignoreDuringBuilds: true }` was here. Next 16 removed build-time
   // linting and rejects the key as unrecognized, so every build printed an
   // invalid-config warning. Linting is a separate command now: `npm run lint`.
+  // Baked into the build so /api/version can name the commit being served.
+  // deploy_vps_update.py exports DEPLOYED_COMMIT before building; inlining it
+  // here (rather than reading it at runtime) means the answer comes from the
+  // compiled code itself, so it cannot disagree with what was built. Empty for
+  // local builds and CI, where /api/version answers null.
+  env: { DEPLOYED_COMMIT: process.env.DEPLOYED_COMMIT ?? '' },
   serverExternalPackages: ['ffmpeg-static'],
   reactStrictMode: false,
   images: {

@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+"""Publish the current commit to the VPS and confirm the live site serves it.
+
+Usage:
+    python deploy_vps_update.py              # publish HEAD
+    python deploy_vps_update.py --check-live # only report what is live now
+"""
+import json
 import os
 import subprocess
 import sys
@@ -17,6 +24,11 @@ for stream in (sys.stdout, sys.stderr):
 BASE_DIR = Path(__file__).resolve().parent
 TAR_PATH = BASE_DIR / "deploy_update.tar.gz"
 
+LIVE_BASE_URL = os.environ.get("LIVE_BASE_URL", "https://nexuscut.io").rstrip("/")
+# A rebuild plus a process restart takes a few seconds; the wait covers a slow
+# start without hanging forever when the deploy genuinely did not take.
+LIVE_VERIFY_TIMEOUT = int(os.environ.get("LIVE_VERIFY_TIMEOUT", "90"))
+
 # Everything the server needs to rebuild the site. src/ is the app; route
 # handlers read columns that only exist in schema.prisma, so shipping it keeps
 # the deployed Prisma client and the database in step.
@@ -30,6 +42,60 @@ def git(*args):
         capture_output=True,
         text=True,
     ).stdout
+
+
+def live_commit():
+    """The commit the live site says it is serving, or None if it will not say."""
+    req = urllib.request.Request(
+        f"{LIVE_BASE_URL}/api/version?t={time.time()}",
+        headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as response:
+        return json.loads(response.read().decode("utf-8", "replace")).get("commit")
+
+
+def wait_for_commit(target, timeout=LIVE_VERIFY_TIMEOUT, interval=5):
+    """Poll the live site until it reports `target`. Returns (matched, seen)."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            seen = live_commit()
+        except (urllib.error.URLError, OSError, ValueError):
+            seen = None
+        if seen and (seen == target or seen.startswith(target) or target.startswith(seen)):
+            return True, seen
+        if time.time() >= deadline:
+            return False, seen
+        time.sleep(interval)
+
+
+def describe_commit_check(target, matched, seen):
+    if matched:
+        return f"Live site is serving {seen[:7]}, which is the commit published here ({target[:7]})."
+    if seen is None:
+        return (
+            f"The live site did not answer {LIVE_BASE_URL}/api/version, so the build it is "
+            "running cannot be identified. Either the site is down, or it is still serving a "
+            "build from before this check existed. Open that URL in a browser to see which; "
+            "if the page is fine, publish again once the current version is live."
+        )
+    return (
+        f"The live site is still serving {seen[:7]}, but this checkout is {target[:7]}. "
+        "The upload and build finished, so the old copy is what is answering requests. "
+        "Check `pm2 status` and the end of `pm2 logs nexuscut --lines 40` on the server; "
+        "the app most likely failed to start and PM2 kept the previous process."
+    )
+
+
+# `--check-live` answers "what is the site serving right now?" without touching
+# the server, so a deploy can be confirmed later and this check can be tested
+# against a stub by pointing LIVE_BASE_URL at it.
+if "--check-live" in sys.argv:
+    head_commit = git("rev-parse", "HEAD").strip()
+    print(f"Asking {LIVE_BASE_URL} which commit it serves (up to {LIVE_VERIFY_TIMEOUT}s)...")
+    matched_now, seen_now = wait_for_commit(head_commit)
+    print(describe_commit_check(head_commit, matched_now, seen_now))
+    sys.exit(0 if matched_now else 1)
 
 
 print("1. Resolving the commit to deploy...")
@@ -129,8 +195,15 @@ if db_status != 0:
     ssh.close()
     exit(1)
 
-print("5. Triggering production build on VPS (export NODE_OPTIONS=--max_old_space_size=2048 && npm run build)...")
-build_cmd = "cd /var/www/nexuscut && export NODE_OPTIONS=--max_old_space_size=2048 && npm run build"
+print("5. Triggering production build on VPS, stamped with this commit...")
+# DEPLOYED_COMMIT is what /api/version will answer: it is inlined by
+# next.config.mjs during this build, so the value names the code being compiled,
+# not whatever happens to be in the environment when the process restarts.
+build_cmd = (
+    "cd /var/www/nexuscut && "
+    f"export DEPLOYED_COMMIT={commit} NODE_OPTIONS=--max_old_space_size=2048 && "
+    "npm run build"
+)
 stdin, stdout, stderr = ssh.exec_command(build_cmd)
 
 # Stream output in real time
@@ -168,16 +241,28 @@ ssh.close()
 if TAR_PATH.exists():
     TAR_PATH.unlink()
 
-print("7. Verifying live deployment over HTTPS...")
+print("7. Confirming the live site is serving this commit...")
+# This is the check that makes the rest meaningful: every check below would pass
+# against last month's build too, because they only prove pages exist. Waiting
+# for the stamped commit proves the browser is being given the code just built.
 time.sleep(3)
-req = urllib.request.Request("https://nexuscut.io/", headers={"User-Agent": "Mozilla/5.0"})
+matched, seen = wait_for_commit(commit)
+print(describe_commit_check(commit, matched, seen))
+if not matched:
+    if TAR_PATH.exists():
+        TAR_PATH.unlink()
+    print("The deploy was uploaded and built, but the live site could not be confirmed to be running it.")
+    sys.exit(1)
+
+print("7b. Checking the pages this deploy exists to serve...")
+req = urllib.request.Request(f"{LIVE_BASE_URL}/", headers={"User-Agent": "Mozilla/5.0"})
 with urllib.request.urlopen(req, timeout=15) as r:
     home_html = r.read().decode('utf-8', errors='ignore')
     print("Homepage Status:", r.status)
     print("Homepage has Pricing Grid:", "Simple, Transparent Pricing" in home_html or "$12" in home_html)
     print("Homepage has System Specs:", "Export & System Limits" in home_html or "Hardware Requirements" in home_html)
 
-req_pricing = urllib.request.Request("https://nexuscut.io/pricing", headers={"User-Agent": "Mozilla/5.0"})
+req_pricing = urllib.request.Request(f"{LIVE_BASE_URL}/pricing", headers={"User-Agent": "Mozilla/5.0"})
 with urllib.request.urlopen(req_pricing, timeout=15) as r:
     pricing_html = r.read().decode('utf-8', errors='ignore')
     print("Pricing Status:", r.status)
@@ -186,7 +271,7 @@ with urllib.request.urlopen(req_pricing, timeout=15) as r:
 # The endpoints this deploy exists to publish: a JSON answer means the route is
 # live, and the React 404 page would announce itself as text/html.
 for path in ("/api/export-allowance", "/api/user/me"):
-    req_api = urllib.request.Request(f"https://nexuscut.io{path}", headers={"User-Agent": "Mozilla/5.0"})
+    req_api = urllib.request.Request(f"{LIVE_BASE_URL}{path}", headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urllib.request.urlopen(req_api, timeout=15) as r:
             body = r.read().decode('utf-8', errors='ignore')
@@ -197,7 +282,7 @@ for path in ("/api/export-allowance", "/api/user/me"):
 # Sign-in emails fall back to the Site URL, so this page has to exist before that
 # setting can be pointed at it. A 404 here would send every magic link to Next's
 # not-found page; the noindex meta proves the handoff page is what answered.
-req_handoff = urllib.request.Request("https://nexuscut.io/auth/app", headers={"User-Agent": "Mozilla/5.0"})
+req_handoff = urllib.request.Request(f"{LIVE_BASE_URL}/auth/app", headers={"User-Agent": "Mozilla/5.0"})
 try:
     with urllib.request.urlopen(req_handoff, timeout=15) as r:
         handoff_html = r.read().decode('utf-8', errors='ignore')
@@ -209,7 +294,7 @@ except urllib.error.HTTPError as e:
 # No signature is sent, so 401/400 is the correct answer; 404 means the route
 # never made it into the build.
 req_hook = urllib.request.Request(
-    "https://nexuscut.io/api/revenuecat/webhook",
+    f"{LIVE_BASE_URL}/api/revenuecat/webhook",
     data=b"{}",
     headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
     method="POST",
