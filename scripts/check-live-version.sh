@@ -23,6 +23,15 @@ if [ -z "$expected" ]; then
   expected=$(git rev-parse --verify --quiet refs/tags/live || true)
 fi
 if [ -z "$expected" ]; then
+  # In CI the tag should always be there: actions/checkout fetches tags with
+  # fetch-depth 0, and the publish script creates it. Skipping there would turn
+  # a broken check into a green run, so it fails instead. Locally, a skip is
+  # honest: nothing has been published from this machine yet.
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "::error::No 'live' tag in this checkout, so the live site cannot be compared with the last publish."
+    echo "The tag is created by deploy_vps_update.py when a publish is confirmed live."
+    exit 1
+  fi
   echo "No 'live' tag: nothing has been published with the stamping script yet."
   echo "Skipping the comparison rather than reporting drift that cannot be known."
   exit 0
