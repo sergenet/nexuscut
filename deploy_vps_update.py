@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import os
+import subprocess
 import sys
-import tarfile
 import paramiko
 import time
 import urllib.error
@@ -17,18 +17,43 @@ for stream in (sys.stdout, sys.stderr):
 BASE_DIR = Path(__file__).resolve().parent
 TAR_PATH = BASE_DIR / "deploy_update.tar.gz"
 
-print("1. Creating tar archive of src/ ...")
-with tarfile.open(TAR_PATH, "w:gz") as tar:
-    tar.add(BASE_DIR / "src", arcname="src")
-    if (BASE_DIR / "package.json").exists():
-        tar.add(BASE_DIR / "package.json", arcname="package.json")
-    if (BASE_DIR / "next.config.mjs").exists():
-        tar.add(BASE_DIR / "next.config.mjs", arcname="next.config.mjs")
-    # Route handlers read columns that only exist in this file, so shipping the
-    # schema is what keeps the deployed client and the database in step.
-    if (BASE_DIR / "prisma" / "schema.prisma").exists():
-        tar.add(BASE_DIR / "prisma" / "schema.prisma", arcname="prisma/schema.prisma")
+# Everything the server needs to rebuild the site. src/ is the app; route
+# handlers read columns that only exist in schema.prisma, so shipping it keeps
+# the deployed Prisma client and the database in step.
+DEPLOYED_PATHS = ["src", "package.json", "next.config.mjs", "prisma/schema.prisma"]
 
+
+def git(*args):
+    return subprocess.run(
+        ["git", "-C", str(BASE_DIR), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+print("1. Resolving the commit to deploy...")
+commit = git("rev-parse", "HEAD").strip()
+branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()
+
+# Deploy the commit, not the folder. Tarring the working tree shipped whatever
+# happened to be saved at the moment of the run, so the live site could contain
+# a fix that was never committed -- and nothing recorded what was actually
+# serving. `git archive` can only export a commit, so the deployed code is
+# reproducible from its SHA and comparing that SHA with origin/main tells you
+# what production is running.
+dirty = git("status", "--porcelain", "--", *DEPLOYED_PATHS).strip()
+if dirty:
+    print("REFUSING TO DEPLOY: these deployed paths have uncommitted changes:")
+    for line in dirty.splitlines():
+        print(f"   {line}")
+    print("Commit them (or revert them), then run this again. Nothing was uploaded.")
+    sys.exit(1)
+
+print(f"   {branch} @ {commit[:7]}")
+
+print("2. Creating tar archive from that commit...")
+git("archive", "--format=tar.gz", f"--output={TAR_PATH}", commit, *DEPLOYED_PATHS)
 tar_size_mb = TAR_PATH.stat().st_size / (1024 * 1024)
 print(f"Archive created: {tar_size_mb:.2f} MB")
 

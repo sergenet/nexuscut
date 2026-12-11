@@ -6,8 +6,9 @@ const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: 'standalone',
-  typescript: { ignoreBuildErrors: true },
-  eslint: { ignoreDuringBuilds: true },
+  // `eslint: { ignoreDuringBuilds: true }` was here. Next 16 removed build-time
+  // linting and rejects the key as unrecognized, so every build printed an
+  // invalid-config warning. Linting is a separate command now: `npm run lint`.
   serverExternalPackages: ['ffmpeg-static'],
   reactStrictMode: false,
   images: {
