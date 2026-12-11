@@ -1,6 +1,7 @@
 import { MetadataRoute } from 'next';
 import { getAllBlogSlugs, getBlogPostBySlug } from '@/lib/blogData';
 import { academyLessons } from '@/lib/academyData';
+import { COMPARE_PAGES } from '@/lib/comparePages';
 
 // Publishing or scheduling a post from the admin panel changes which URLs
 // exist, so the sitemap must re-render instead of freezing at build time.
@@ -23,6 +24,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     '/brand-kit',
     '/labs',
     '/compare/nexuscut-vs-nexusclips',
+    ...COMPARE_PAGES.map((p) => `/compare/${p.slug}`),
     '/tutorial',
     '/help',
     '/blog',

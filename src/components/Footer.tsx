@@ -67,13 +67,17 @@ export default function Footer() {
             </ul>
           </div>
 
-          {/* Column 4: Free Tools */}
+          {/* Column 4: Free Tools & Alternatives */}
           <div>
             <h4 className="text-white font-bold mb-6 tracking-wide">Free Tools</h4>
             <ul className="flex flex-col gap-3">
               <FooterLink href="/tools/tiktok-caption-generator">TikTok Caption Generator</FooterLink>
               <FooterLink href="/tools/youtube-shorts-maker">YouTube Shorts Maker</FooterLink>
               <FooterLink href="/tools/viral-hook-generator">Viral Hook Generator</FooterLink>
+              <FooterLink href="/compare/capcut-alternative">CapCut Web Alternative</FooterLink>
+              <FooterLink href="/compare/veed-alternative">VEED.IO Alternative</FooterLink>
+              <FooterLink href="/compare/kapwing-alternative">Kapwing Alternative</FooterLink>
+              <FooterLink href="/compare/descript-alternative">Descript Alternative</FooterLink>
             </ul>
           </div>
 
