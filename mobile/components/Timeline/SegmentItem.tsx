@@ -294,7 +294,10 @@ export default function SegmentItem({ segment }: SegmentItemProps) {
           </View>
         )}
         
-        {segment.type === 'video' && frames.length === 0 && (
+        {/* Frames come from FrameExtractor, which is web-only. On a phone it
+            returns nothing, so an unconditional placeholder left every clip
+            saying "Generating frames..." forever. */}
+        {segment.type === 'video' && frames.length === 0 && Platform.OS === 'web' && (
           <View style={styles.loadingStrip}>
             <Text style={{color: '#a1a1aa', fontSize: 10}}>Generating frames...</Text>
           </View>

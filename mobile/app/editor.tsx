@@ -1,4 +1,4 @@
-import { View, Text, StyleSheet, TouchableOpacity, Alert, Animated, ScrollView, TextInput, PanResponder, useWindowDimensions } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, Alert, Animated, ScrollView, TextInput, PanResponder, useWindowDimensions, Image } from 'react-native';
 import Timeline from '../components/Timeline/Timeline';
 import { User } from '@supabase/supabase-js';
 import { useEditorStore, MediaItem, Track } from '../store/useEditorStore';
@@ -53,7 +53,37 @@ const initMediaPipe = async () => {
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import { createVideoPlayer, useVideoPlayer, VideoView } from 'expo-video';
-import { useFocusEffect, useRouter } from 'expo-router';
+import {
+  useAudioRecorder,
+  useAudioPlayer,
+  RecordingPresets,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+} from 'expo-audio';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+
+const MOBILE_TEXT_PLACEHOLDERS = new Set(['Headline', 'Subtitle', 'Body Text']);
+
+function resolveMobileTextPlaceholderChange(prev: string, next: string): string {
+  if (!MOBILE_TEXT_PLACEHOLDERS.has(prev)) return next;
+  if (next === prev) return next;
+  if (next.length < prev.length) return '';
+  if (next.startsWith(prev)) return next.slice(prev.length);
+  if (next.endsWith(prev)) return next.slice(0, next.length - prev.length);
+  let prefixLen = 0;
+  while (prefixLen < prev.length && prev[prefixLen] === next[prefixLen]) prefixLen++;
+  let suffixLen = 0;
+  while (
+    suffixLen < prev.length - prefixLen &&
+    prev[prev.length - 1 - suffixLen] === next[next.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+  if (prefixLen + suffixLen === prev.length) {
+    return next.slice(prefixLen, next.length - suffixLen);
+  }
+  return next;
+}
 import { randomId } from '../lib/random-id';
 import { accountHeaders } from '../lib/account';
 import EmailSignIn from '../components/EmailSignIn';
@@ -233,11 +263,36 @@ export default function Editor() {
   const [exportError, setExportError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
+  // The landing page's "Sign in" arrives here with ?login=1, so the account
+  // sheet opens without the customer first having to find the toolbar button.
+  const { login } = useLocalSearchParams<{ login?: string }>();
   const [showProjectsModal, setShowProjectsModal] = useState(false);
   const [cloudProjects, setCloudProjects] = useState<CloudProject[]>([]);
 
   const [isSaving, setIsSaving] = useState(false);
   const exportScale = useRef(new Animated.Value(1)).current;
+  const exportRunIdRef = useRef(0);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const exportWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportWaitResolveRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      exportRunIdRef.current += 1;
+      if (exportAbortRef.current) {
+        exportAbortRef.current.abort();
+        exportAbortRef.current = null;
+      }
+      if (exportWaitTimerRef.current) {
+        clearTimeout(exportWaitTimerRef.current);
+        exportWaitTimerRef.current = null;
+      }
+      if (exportWaitResolveRef.current) {
+        exportWaitResolveRef.current();
+        exportWaitResolveRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
@@ -249,8 +304,43 @@ export default function Editor() {
     });
   }, []);
 
+  useEffect(() => {
+    if (login === '1' && !user) setShowAuthModal(true);
+  }, [login, user]);
+
   const handleLogout = async () => {
     await supabase.auth.signOut();
+  };
+
+  /**
+   * Tapping a library clip appends it to its track.
+   *
+   * Dragging is the desktop gesture; on a phone it is fiddly, and the tap used
+   * to switch a "preview source" mode that only the web player implemented, so
+   * on Android a tap looked like a dead control.
+   */
+  const addMediaToTimeline = (item: MediaItem) => {
+    if (item.type === 'live' || item.type === 'effect') return;
+    const trackId = item.type === 'image' ? 'image-1' : item.type === 'audio' ? 'audio-1' : item.type === 'text' ? 'text-1' : 'video-1';
+    const track = useEditorStore.getState().tracks.find(t => t.id === trackId);
+    const dropTime = track && track.segments.length > 0
+      ? Math.max(...track.segments.map(s => s.end))
+      : 0;
+    const newId = randomId();
+
+    addSegment(trackId, {
+      id: newId,
+      trackId,
+      start: dropTime,
+      end: dropTime + item.duration,
+      duration: item.duration,
+      type: item.type,
+      src: item.uri,
+      trimStart: 0,
+      trimEnd: item.duration,
+    });
+    useEditorStore.getState().selectSegment(newId);
+    setActivePreviewMode('program');
   };
 
   const handleSaveToCloud = async () => {
@@ -435,19 +525,135 @@ export default function Editor() {
 
   const player = useVideoPlayer(activeMedia || 'https://www.w3schools.com/html/mov_bbb.mp4');
 
-  // Sync Video with Timeline (Native and Web)
+  // Native Voiceover Recorder & Audio Track Preview Player (expo-audio)
+  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const [isRecordingVoiceover, setIsRecordingVoiceover] = useState(false);
+  const voiceoverStartTimeRef = useRef(0);
+  const voiceoverStartedAtRef = useRef(0);
+  const voiceoverCountRef = useRef(1);
+
+  const audioTrackForDerived = tracks.find(t => t.id === 'audio-1');
+  const currentAudioSegment = audioTrackForDerived?.segments.find(s => currentTime >= s.start && currentTime < s.end);
+  const activeAudioUri = currentAudioSegment?.src || null;
+  const audioPlayer = useAudioPlayer(activeAudioUri || null);
+
+  // Sync Video with Timeline (Native and Web) and mute speaker during voiceover recording
   useEffect(() => {
     if (Platform.OS === 'web') {
       if (webVideoRef.current) {
+        webVideoRef.current.muted = isRecordingVoiceover;
         if (!isPlaying) {
           webVideoRef.current.pause();
         }
       }
     } else if (player) {
+      player.muted = isRecordingVoiceover;
       if (isPlaying) player.play();
       else player.pause();
     }
-  }, [isPlaying, player, activeMedia]);
+  }, [isPlaying, isRecordingVoiceover, player, activeMedia]);
+
+  // Sync Audio Track (voiceovers / imported audio) during native preview playback
+  useEffect(() => {
+    if (Platform.OS === 'web' || !audioPlayer) return;
+    if (!currentAudioSegment || !activeAudioUri || isRecordingVoiceover || !isPlaying) {
+      try { audioPlayer.pause(); } catch {}
+      return;
+    }
+    const targetOffset = Math.max(0, (currentTime - currentAudioSegment.start) + (currentAudioSegment.trimStart || 0));
+    try {
+      if (!audioPlayer.playing) {
+        if (Math.abs((audioPlayer.currentTime || 0) - targetOffset) > 0.15) {
+          void audioPlayer.seekTo(targetOffset);
+        }
+        audioPlayer.play();
+      } else if (Math.abs((audioPlayer.currentTime || 0) - targetOffset) > 0.45) {
+        void audioPlayer.seekTo(targetOffset);
+      }
+    } catch {}
+  }, [isPlaying, isRecordingVoiceover, currentTime, activeAudioUri, currentAudioSegment, audioPlayer]);
+
+  const stopNativeVoiceover = React.useCallback(async (pausePlayback = true) => {
+    if (!isRecordingVoiceover) return;
+    setIsRecordingVoiceover(false);
+    if (pausePlayback) setIsPlaying(false);
+    try {
+      await audioRecorder.stop();
+      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
+      const recordedUri = audioRecorder.uri;
+      const elapsedSec = Math.max(0.2, (Date.now() - voiceoverStartedAtRef.current) / 1000);
+      if (recordedUri) {
+        const label = `Voiceover ${voiceoverCountRef.current++}`;
+        const mediaId = `vo_${Date.now()}`;
+        addMediaToLibrary({
+          id: mediaId,
+          type: 'audio',
+          uri: recordedUri,
+          name: `${label}.m4a`,
+          duration: elapsedSec,
+        });
+        const segId = randomId();
+        const start = voiceoverStartTimeRef.current;
+        addSegment('audio-1', {
+          id: segId,
+          trackId: 'audio-1',
+          start,
+          end: start + elapsedSec,
+          duration: elapsedSec,
+          trimStart: 0,
+          trimEnd: elapsedSec,
+          type: 'audio',
+          src: recordedUri,
+          uri: recordedUri,
+        });
+        useEditorStore.getState().selectSegment(segId);
+      }
+    } catch (err) {
+      Alert.alert('Recording error', err instanceof Error ? err.message : 'Could not save voiceover recording.');
+    }
+  }, [isRecordingVoiceover, audioRecorder, setIsPlaying, addMediaToLibrary, addSegment]);
+
+  const handleToggleVoiceover = async () => {
+    if (isRecordingVoiceover) {
+      await stopNativeVoiceover(true);
+      return;
+    }
+    try {
+      const perm = await requestRecordingPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('Microphone permission needed', 'Allow microphone access in Settings to record voiceovers.');
+        return;
+      }
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await audioRecorder.prepareToRecordAsync();
+      voiceoverStartTimeRef.current = useEditorStore.getState().currentTime;
+      voiceoverStartedAtRef.current = Date.now();
+      setIsRecordingVoiceover(true);
+      audioRecorder.record();
+      setIsPlaying(true);
+    } catch (err) {
+      setIsRecordingVoiceover(false);
+      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }).catch(() => {});
+      Alert.alert('Could not start recording', err instanceof Error ? err.message : 'Please check microphone permissions.');
+    }
+  };
+
+  const handleStartOver = () => {
+    Alert.alert(
+      'Start Over',
+      'Clear the timeline and imported media for a fresh project?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Start Over',
+          style: 'destructive',
+          onPress: () => {
+            useEditorStore.getState().resetProject();
+          },
+        },
+      ]
+    );
+  };
 
   // Playhead Animation Loop (Timeline Engine)
   const lastDropTimeRef = useRef(0);
@@ -901,24 +1107,40 @@ export default function Editor() {
       const splitPoint = currentTime;
       const leftDuration = splitPoint - seg.start;
       const rightDuration = seg.end - splitPoint;
+      const rightId = randomId();
       
       // Update original (left) segment
       updateSegment(seg.trackId, seg.id, {
         duration: leftDuration,
-        end: splitPoint
+        end: splitPoint,
+        trimEnd: (seg.trimStart || 0) + leftDuration,
       });
       
-      // Create new segment for the right half
+      // Create new segment for the right half and select it so one tap on Delete removes the tail
       addSegment(seg.trackId, {
         ...seg,
-        id: randomId(),
+        id: rightId,
         start: splitPoint,
         end: splitPoint + rightDuration,
         duration: rightDuration,
-        trimStart: (seg.trimStart || 0) + leftDuration
+        trimStart: (seg.trimStart || 0) + leftDuration,
       });
+      useEditorStore.getState().selectSegment(rightId);
     } else {
       Alert.alert("Move Playhead", "Move the playhead over the selected clip to split it.");
+    }
+  };
+
+  const handleTrimAtPlayhead = (side: 'start' | 'end') => {
+    if (!selectedSegmentId) {
+      Alert.alert('Select a clip', 'Tap a video or audio clip on the timeline first.');
+      return;
+    }
+    const track = tracks.find(t => t.segments.some(s => s.id === selectedSegmentId));
+    if (!track) return;
+    const ok = useEditorStore.getState().trimSegmentAtPlayhead(track.id, selectedSegmentId, currentTime, side);
+    if (!ok) {
+      Alert.alert('Move Playhead', `Move the playhead inside the selected clip to trim its ${side}.`);
     }
   };
 
@@ -1011,11 +1233,33 @@ export default function Editor() {
     void refreshAllowance();
   };
 
+  const handleCancelExport = () => {
+    exportRunIdRef.current += 1;
+    if (exportAbortRef.current) {
+      exportAbortRef.current.abort();
+      exportAbortRef.current = null;
+    }
+    if (exportWaitTimerRef.current) {
+      clearTimeout(exportWaitTimerRef.current);
+      exportWaitTimerRef.current = null;
+    }
+    if (exportWaitResolveRef.current) {
+      exportWaitResolveRef.current();
+      exportWaitResolveRef.current = null;
+    }
+    setIsExporting(false);
+    setExportError(null);
+    setExportProgress(0);
+    setLiveLogs([]);
+  };
+
   const handleRenderVideo = async () => {
+    const runId = ++exportRunIdRef.current;
     setShowExportSettings(false);
     setIsExporting(true);
     setExportError(null);
     setExportProgress(0);
+    setLiveLogs(['Preparing media for upload…']);
     
     try {
       {
@@ -1027,11 +1271,13 @@ export default function Editor() {
         const formData = new FormData();
         const sourceIndexes = new Map<string, number>();
         for (const segment of videoSegments) {
+          if (exportRunIdRef.current !== runId) return;
           if (!segment.src || sourceIndexes.has(segment.src)) continue;
           const index = sourceIndexes.size;
           sourceIndexes.set(segment.src, index);
           if (Platform.OS === 'web') {
             const sourceResponse = await fetch(segment.src);
+            if (exportRunIdRef.current !== runId) return;
             formData.append(`videoFile_${index}`, await sourceResponse.blob(), `video-${index}.mp4`);
           } else {
             formData.append(`videoFile_${index}`, {
@@ -1063,7 +1309,44 @@ export default function Editor() {
           isTitle: true,
         })));
         formData.append('captions', JSON.stringify(captions));
-        formData.append('audioFx', '[]');
+
+        const audioSegments = tracks
+          .filter(track => track.type === 'audio')
+          .flatMap(track => track.segments)
+          .filter(segment => Boolean(segment.src));
+        const audioIndexes = new Map<string, number>();
+        const audioFxPayload: Array<{ fileIndex: number; start: number; duration: number; sourceStart: number; volume: number }> = [];
+        for (const segment of audioSegments) {
+          if (exportRunIdRef.current !== runId) return;
+          if (!segment.src) continue;
+          let idx = audioIndexes.get(segment.src);
+          if (idx === undefined) {
+            idx = audioIndexes.size;
+            audioIndexes.set(segment.src, idx);
+            const isWav = segment.src.toLowerCase().endsWith('.wav');
+            const ext = isWav ? 'wav' : 'm4a';
+            const mime = isWav ? 'audio/wav' : 'audio/mp4';
+            if (Platform.OS === 'web') {
+              const audioResp = await fetch(segment.src);
+              if (exportRunIdRef.current !== runId) return;
+              formData.append(`audioFile_${idx}`, await audioResp.blob(), `audio-${idx}.${ext}`);
+            } else {
+              formData.append(`audioFile_${idx}`, {
+                uri: segment.src,
+                name: `audio-${idx}.${ext}`,
+                type: mime,
+              } as unknown as Blob);
+            }
+          }
+          audioFxPayload.push({
+            fileIndex: idx,
+            start: segment.start,
+            duration: segment.duration,
+            sourceStart: segment.trimStart || 0,
+            volume: 1,
+          });
+        }
+        formData.append('audioFx', JSON.stringify(audioFxPayload));
         formData.append('brollSegments', '[]');
         const outputWidth = aspectRatio === 'custom' ? Number(customWidth) : aspectRatio === '9:16' ? 1080 : aspectRatio === '1:1' ? 1080 : 1920;
         const outputHeight = aspectRatio === 'custom' ? Number(customHeight) : aspectRatio === '9:16' ? 1920 : aspectRatio === '1:1' ? 1080 : 1080;
@@ -1075,15 +1358,26 @@ export default function Editor() {
         formData.append('exportQuality', 'high');
         formData.append('framingMode', 'fill');
 
+        if (exportRunIdRef.current !== runId) return;
         setLiveLogs(['Uploading media to the NexusCut renderer…']);
+        const headers = await accountHeaders();
+        if (exportRunIdRef.current !== runId) return;
+
         // Signed in: the account pays and is gated. Signed out: this install's
-        // allowance applies.
+        // allowance applies. AbortController lets the user stop mid-upload.
+        const uploadController = new AbortController();
+        exportAbortRef.current = uploadController;
         const submission = await fetch(`${apiBase}/api/export`, {
           method: 'POST',
           body: formData,
-          headers: await accountHeaders(),
+          headers,
+          signal: uploadController.signal,
         });
+        exportAbortRef.current = null;
+        if (exportRunIdRef.current !== runId) return;
+
         const submissionData: { jobId?: string; error?: string; code?: string } = await submission.json();
+        if (exportRunIdRef.current !== runId) return;
         if (submissionData.code === 'EXPORT_LIMIT') {
           // Free allowance is spent: this is the upgrade moment, not an error.
           setExportError(null);
@@ -1102,9 +1396,26 @@ export default function Editor() {
         if (!submission.ok || !submissionData.jobId) throw new Error(submissionData.error || 'The export could not be queued.');
 
         for (let attempt = 0; attempt < 180; attempt += 1) {
-          await new Promise(resolve => setTimeout(resolve, 2000));
-          const statusResponse = await fetch(`${apiBase}/api/export/status?id=${encodeURIComponent(submissionData.jobId)}`);
+          if (exportRunIdRef.current !== runId) return;
+          await new Promise<void>(resolve => {
+            exportWaitResolveRef.current = resolve;
+            exportWaitTimerRef.current = setTimeout(() => {
+              exportWaitTimerRef.current = null;
+              exportWaitResolveRef.current = null;
+              resolve();
+            }, 2000);
+          });
+          if (exportRunIdRef.current !== runId) return;
+          const statusController = new AbortController();
+          exportAbortRef.current = statusController;
+          const statusResponse = await fetch(
+            `${apiBase}/api/export/status?id=${encodeURIComponent(submissionData.jobId)}`,
+            { signal: statusController.signal }
+          );
+          exportAbortRef.current = null;
+          if (exportRunIdRef.current !== runId) return;
           const status: { status?: string; progress?: number; stage?: string; error?: string } = await statusResponse.json();
+          if (exportRunIdRef.current !== runId) return;
           if (!statusResponse.ok) throw new Error(status.error || 'The export status could not be read.');
           setExportProgress(status.progress || 0);
           setLiveLogs([status.stage || status.status || 'Rendering…']);
@@ -1112,9 +1423,17 @@ export default function Editor() {
           if (status.status === 'completed') {
             const downloadUrl = `${apiBase}/api/export/download?id=${encodeURIComponent(submissionData.jobId)}`;
             if (Platform.OS === 'web') {
-              const downloadResponse = await fetch(downloadUrl);
+              const dlController = new AbortController();
+              exportAbortRef.current = dlController;
+              const downloadResponse = await fetch(downloadUrl, { signal: dlController.signal });
+              exportAbortRef.current = null;
+              if (exportRunIdRef.current !== runId) return;
               if (!downloadResponse.ok) throw new Error('The rendered video could not be downloaded.');
               const objectUrl = URL.createObjectURL(await downloadResponse.blob());
+              if (exportRunIdRef.current !== runId) {
+                URL.revokeObjectURL(objectUrl);
+                return;
+              }
               const anchor = document.createElement('a');
               anchor.href = objectUrl;
               anchor.download = `NexusCut_Export_${Date.now()}.mp4`;
@@ -1126,10 +1445,13 @@ export default function Editor() {
               return;
             }
             const permission = await MediaLibrary.requestPermissionsAsync();
+            if (exportRunIdRef.current !== runId) return;
             if (!permission.granted) throw new Error('Photo-library permission is required to save the exported video.');
             const destination = new File(Paths.cache, `NexusCut_Export_${Date.now()}.mp4`);
             const downloaded = await File.downloadFileAsync(downloadUrl, destination, { idempotent: true });
+            if (exportRunIdRef.current !== runId) return;
             await MediaLibrary.createAssetAsync(downloaded.uri);
+            if (exportRunIdRef.current !== runId) return;
             setIsExporting(false);
             setExportProgress(100);
             Alert.alert('Export Complete', 'The rendered video was saved to your media library.');
@@ -1140,6 +1462,10 @@ export default function Editor() {
       }
 
     } catch (e: unknown) {
+      exportAbortRef.current = null;
+      if (exportRunIdRef.current !== runId) {
+        return;
+      }
       console.error("FFMPEG EXPORT ERROR:", e);
       const message = e instanceof Error ? e.message : String(e);
       setLiveLogs(prev => [...prev, "ERROR: " + message]);
@@ -1429,7 +1755,10 @@ export default function Editor() {
 
       {/* Top Bar */}
       <View style={[styles.topBar, { paddingTop: insets.top, height: 64 + insets.top }]}>
-        <Text style={styles.logoText}>NexusCut Pro</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <Image source={require('../assets/logo.png')} style={{ width: 28, height: 28, borderRadius: 7 }} />
+          <Text style={styles.logoText}>NexusCut Pro</Text>
+        </View>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -1494,6 +1823,13 @@ export default function Editor() {
           </TouchableOpacity>
 
           <TouchableOpacity 
+            style={[styles.saveBtn, { backgroundColor: 'rgba(244,63,94,0.14)', borderWidth: 1, borderColor: 'rgba(244,63,94,0.4)' }]} 
+            onPress={handleStartOver}
+          >
+            <Ionicons name="trash-outline" size={16} color="#fb7185" />
+            <Text style={[styles.saveBtnText, { color: '#fda4af' }]}>Start Over</Text>
+          </TouchableOpacity>
+          <TouchableOpacity 
             style={[styles.saveBtn, { backgroundColor: '#18181b', borderWidth: 1, borderColor: '#3f3f46' }]} 
             onPress={handleSaveLocal}
           >
@@ -1548,6 +1884,12 @@ export default function Editor() {
             <Text style={styles.saveBtnText}>{isSaving ? 'Saving...' : 'Cloud'}</Text>
           </TouchableOpacity>
 
+        </ScrollView>
+
+        {/* Account controls stay outside the scrolling actions: on a phone the
+            tool row overflows, and a Login button you have to swipe sideways to
+            find is a Login button that does not exist. */}
+        <View style={styles.topBarPinned}>
           {user ? (
             <TouchableOpacity onPress={handleLogout} style={styles.userBadge}>
               <Ionicons name="person-circle" size={24} color="#38bdf8" />
@@ -1561,7 +1903,7 @@ export default function Editor() {
           <TouchableOpacity onPress={() => router.push('/settings')} activeOpacity={0.7}>
             <Ionicons name="settings-outline" size={24} color="#a1a1aa" />
           </TouchableOpacity>
-        </ScrollView>
+        </View>
       </View>
 
       {/* Auth Modal */}
@@ -1670,7 +2012,10 @@ export default function Editor() {
 
             {activeTab === 'media' && (
               <ScrollView style={styles.libraryContainer}>
-                {/* Live Feed Item - always available */}
+                {/* Live Feed is a webcam capture straight into the timeline, which
+                    needs getUserMedia. The phone has no such path, so offering it
+                    there was a button that could only ever do nothing. */}
+                {Platform.OS === 'web' && (
                 <DraggableLibraryItem
                   key="live-feed"
                   item={{ id: 'live-feed-source', type: 'live', uri: 'LIVE_FEED', name: 'Live Feed (Webcam)', duration: 999 }}
@@ -1691,12 +2036,19 @@ export default function Editor() {
                   onDragMove={handleDragMove}
                   onDragEnd={handleDragEnd}
                 />
+                )}
                 {mediaLibrary.map(item => (
                   <DraggableLibraryItem 
                     key={item.id} 
                     item={item} 
                     isActive={activePreviewMediaId === item.id && activePreviewMode === 'source'}
-                    onPress={() => setActivePreviewMode('source', item.id)}
+                    onPress={() => {
+                      // Web keeps the source-preview toggle; on a phone the same
+                      // tap adds the clip, because that is the only outcome the
+                      // native player can actually show.
+                      if (Platform.OS === 'web') setActivePreviewMode('source', item.id);
+                      else addMediaToTimeline(item);
+                    }}
                     onDragStart={handleDragStart}
                     onDragMove={handleDragMove}
                     onDragEnd={handleDragEnd}
@@ -1715,8 +2067,15 @@ export default function Editor() {
 
             {activeTab === 'audio' && (
               <View style={styles.emptyState}>
-                <Ionicons name="musical-notes-outline" size={48} color="#27272a" />
-                <Text style={styles.emptyStateSubtext}>Audio Library</Text>
+                <Ionicons name={isRecordingVoiceover ? "mic" : "musical-notes-outline"} size={48} color={isRecordingVoiceover ? "#f43f5e" : "#27272a"} />
+                <Text style={styles.emptyStateSubtext}>{isRecordingVoiceover ? 'Recording voiceover…' : 'Audio & Voiceover'}</Text>
+                <TouchableOpacity
+                  style={[styles.importBtn, { backgroundColor: isRecordingVoiceover ? '#e11d48' : '#4f46e5', marginBottom: 10 }]}
+                  onPress={handleToggleVoiceover}
+                >
+                  <Ionicons name={isRecordingVoiceover ? "stop-circle-outline" : "mic-outline"} size={20} color="#fff" />
+                  <Text style={styles.importBtnText}>{isRecordingVoiceover ? 'Stop recording' : 'Record voiceover'}</Text>
+                </TouchableOpacity>
                 <TouchableOpacity style={styles.importBtn} onPress={pickAudio}>
                   <Ionicons name="add-circle-outline" size={20} color="#fff" />
                   <Text style={styles.importBtnText}>Import audio</Text>
@@ -2014,9 +2373,13 @@ export default function Editor() {
                       <View style={{ flex: 1, minHeight: 200 }}>
                         <Text style={{ color: '#a1a1aa', fontSize: 12, fontWeight: '600', marginBottom: 8 }}>Text Content</Text>
                         <TextInput 
-                          style={{ flex: 1, backgroundColor: '#09090b', color: '#fff', padding: 16, borderRadius: 8, borderWidth: 1, borderColor: '#52525b', textAlignVertical: 'top', fontSize: 16 }}
+                          style={{ flex: 1, backgroundColor: '#09090b', color: MOBILE_TEXT_PLACEHOLDERS.has(selectedSegment.text || '') ? '#a1a1aa' : '#fff', padding: 16, borderRadius: 8, borderWidth: 1, borderColor: '#52525b', textAlignVertical: 'top', fontSize: 16 }}
                           value={selectedSegment.text || ''}
-                          onChangeText={(t) => updateSegment(selectedSegment.trackId, selectedSegment.id, { text: t })}
+                          onChangeText={(t) => {
+                            const nextText = resolveMobileTextPlaceholderChange(selectedSegment.text || '', t);
+                            updateSegment(selectedSegment.trackId, selectedSegment.id, { text: nextText });
+                          }}
+                          selectTextOnFocus={MOBILE_TEXT_PLACEHOLDERS.has(selectedSegment.text || '')}
                           placeholder="Enter text..."
                           placeholderTextColor="#52525b"
                           multiline
@@ -2174,16 +2537,24 @@ export default function Editor() {
              <TouchableOpacity style={styles.iconBtn} onPress={handleSplitSegment} disabled={!selectedSegmentId}>
                <Ionicons name="cut-outline" size={18} color={selectedSegmentId ? "#fff" : "#52525b"} />
              </TouchableOpacity>
-             <TouchableOpacity style={styles.iconBtn} onPress={handleDeleteSegment} disabled={!selectedSegmentId}>
-               <Ionicons name="trash-outline" size={18} color={selectedSegmentId ? "#fff" : "#52525b"} />
+             <TouchableOpacity style={styles.iconBtn} onPress={() => handleTrimAtPlayhead('end')} disabled={!selectedSegmentId}>
+               <Ionicons name="arrow-forward-circle-outline" size={18} color={selectedSegmentId ? "#fbbf24" : "#52525b"} />
              </TouchableOpacity>
-             <TouchableOpacity style={styles.iconBtn} disabled={!selectedSegmentId}>
-               <Ionicons name="crop-outline" size={18} color={selectedSegmentId ? "#fff" : "#52525b"} />
+             <TouchableOpacity style={styles.iconBtn} onPress={() => handleTrimAtPlayhead('start')} disabled={!selectedSegmentId}>
+               <Ionicons name="arrow-back-circle-outline" size={18} color={selectedSegmentId ? "#a1a1aa" : "#52525b"} />
+             </TouchableOpacity>
+             <TouchableOpacity style={styles.iconBtn} onPress={handleDeleteSegment} disabled={!selectedSegmentId}>
+               <Ionicons name="trash-outline" size={18} color={selectedSegmentId ? "#fb7185" : "#52525b"} />
              </TouchableOpacity>
            </View>
            <View style={styles.toolbarDivider} />
            <View style={styles.toolbarGroup}>
-             <TouchableOpacity style={styles.iconBtn}><Ionicons name="mic-outline" size={18} color="#a1a1aa" /></TouchableOpacity>
+             <TouchableOpacity
+               style={[styles.iconBtn, isRecordingVoiceover && { backgroundColor: '#e11d48', borderRadius: 6 }]}
+               onPress={handleToggleVoiceover}
+             >
+               <Ionicons name={isRecordingVoiceover ? "stop" : "mic-outline"} size={18} color={isRecordingVoiceover ? "#fff" : "#a1a1aa"} />
+             </TouchableOpacity>
            </View>
            
            <View style={{flex: 1}} />
@@ -2308,7 +2679,11 @@ export default function Editor() {
               <View style={{ width: `${Math.max(1, exportProgress)}%`, height: '100%', backgroundColor: exportError ? '#ef4444' : '#38bdf8' }} />
             </View>
             <Text style={{ color: exportError ? '#ef4444' : '#38bdf8', fontWeight: 'bold', marginBottom: 12, textAlign: 'center' }}>
-              {exportError ? 'Export Failed' : (exportProgress > 0 ? `${exportProgress}% Complete` : 'Initializing Engine...')}
+              {exportError
+                ? 'Export Failed'
+                : (exportProgress > 0
+                  ? `${exportProgress}% Complete`
+                  : (liveLogs[liveLogs.length - 1] || 'Preparing media for upload…'))}
             </Text>
 
             {exportError && (
@@ -2319,7 +2694,7 @@ export default function Editor() {
               </ScrollView>
             )}
             
-            {exportError && (
+            {exportError ? (
               <TouchableOpacity 
                 style={{ marginTop: 16, backgroundColor: '#3f3f46', paddingVertical: 8, paddingHorizontal: 16, borderRadius: 6, alignSelf: 'center' }}
                 onPress={() => {
@@ -2328,6 +2703,13 @@ export default function Editor() {
                 }}
               >
                 <Text style={{ color: '#fff', fontWeight: 'bold' }}>Close</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={{ marginTop: 12, backgroundColor: '#dc2626', paddingVertical: 11, paddingHorizontal: 22, borderRadius: 10, alignSelf: 'center' }}
+                onPress={handleCancelExport}
+              >
+                <Text style={{ color: '#fff', fontWeight: 'bold' }}>Cancel Export</Text>
               </TouchableOpacity>
             )}
           </View>
@@ -2390,6 +2772,15 @@ const styles = StyleSheet.create({
   topBarActions: {
     flex: 1,
     marginLeft: 12,
+  },
+  topBarPinned: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginLeft: 12,
+    paddingLeft: 10,
+    borderLeftWidth: 1,
+    borderLeftColor: 'rgba(255,255,255,0.08)',
   },
   topBarActionsContent: {
     flexDirection: 'row',

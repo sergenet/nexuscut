@@ -1,6 +1,6 @@
 {
   "name": "mobile",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "main": "expo-router/entry",
   "dependencies": {
     "@expo/metro-runtime": "~57.0.3",
@@ -13,10 +13,12 @@
     "@supabase/supabase-js": "^2.110.1",
     "@types/uuid": "^10.0.0",
     "expo": "~57.0.4",
+    "expo-audio": "~57.0.5",
     "expo-blur": "~57.0.0",
     "expo-document-picker": "~57.0.0",
     "expo-file-system": "^57.0.0",
     "expo-image-picker": "~57.0.2",
+    "expo-intent-launcher": "~57.0.1",
     "expo-linear-gradient": "~57.0.0",
     "expo-linking": "~57.0.2",
     "expo-media-library": "^57.0.1",

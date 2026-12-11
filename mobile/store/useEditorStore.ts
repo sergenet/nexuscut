@@ -89,10 +89,12 @@ interface EditorState {
   undo: () => void;
   redo: () => void;
   loadDemoProject: () => void;
+  resetProject: () => void;
 
   addTrack: (track: Track) => void;
   addSegment: (trackId: string, segment: TrackSegment) => void;
   updateSegment: (trackId: string, segmentId: string, updates: Partial<TrackSegment>) => void;
+  trimSegmentAtPlayhead: (trackId: string, segmentId: string, playheadTime: number, side: 'start' | 'end') => boolean;
   removeSegment: (trackId: string, segmentId: string) => void;
   selectSegment: (segmentId: string | null) => void;
   moveSegment: (segmentId: string, sourceTrackId: string, targetTrackId: string, newStart: number) => void;
@@ -181,6 +183,25 @@ export const useEditorStore = create<EditorState>((set) => ({
     };
   }),
 
+  resetProject: () => set(() => ({
+    mediaLibrary: [],
+    tracks: [
+      { id: 'background-1', type: 'video', name: 'Background', segments: [] },
+      { id: 'video-1', type: 'video', name: 'Main Video', segments: [] },
+      { id: 'audio-1', type: 'audio', name: 'Audio Track', segments: [] },
+      { id: 'text-1', type: 'text', name: 'Captions', segments: [] },
+    ],
+    selectedSegmentId: null,
+    activePreviewMode: 'program',
+    activePreviewMediaId: null,
+    activeVideoUri: null,
+    currentTime: 0,
+    isPlaying: false,
+    videoDuration: 0,
+    undoStack: [],
+    redoStack: [],
+  })),
+
   undoStack: [],
   redoStack: [],
   
@@ -254,6 +275,49 @@ export const useEditorStore = create<EditorState>((set) => ({
     const maxDur = allSegs.length > 0 ? Math.max(...allSegs.map(s => s.end)) : 0;
     return { ...pushUndo(state), tracks: newTracks, videoDuration: maxDur };
   }),
+
+  trimSegmentAtPlayhead: (trackId, segmentId, playheadTime, side) => {
+    let trimmed = false;
+    set((state) => {
+      const track = state.tracks.find((t) => t.id === trackId);
+      const seg = track?.segments.find((s) => s.id === segmentId);
+      if (!track || !seg) return state;
+
+      const minDur = 0.05;
+      let updated: TrackSegment;
+      if (side === 'end') {
+        if (playheadTime <= seg.start + minDur || playheadTime >= seg.end) return state;
+        const newDur = playheadTime - seg.start;
+        updated = {
+          ...seg,
+          end: playheadTime,
+          duration: newDur,
+          trimEnd: (seg.trimStart || 0) + newDur,
+        };
+      } else {
+        if (playheadTime <= seg.start || playheadTime >= seg.end - minDur) return state;
+        const delta = playheadTime - seg.start;
+        const newDur = seg.end - playheadTime;
+        updated = {
+          ...seg,
+          start: playheadTime,
+          duration: newDur,
+          trimStart: (seg.trimStart || 0) + delta,
+        };
+      }
+
+      trimmed = true;
+      const newTracks = state.tracks.map((t) =>
+        t.id === trackId
+          ? { ...t, segments: t.segments.map((s) => (s.id === segmentId ? updated : s)) }
+          : t
+      );
+      const allSegs = newTracks.flatMap((t) => t.segments);
+      const maxDur = allSegs.length > 0 ? Math.max(...allSegs.map((s) => s.end)) : 0;
+      return { ...pushUndo(state), tracks: newTracks, videoDuration: maxDur, selectedSegmentId: segmentId };
+    });
+    return trimmed;
+  },
 
   removeSegment: (trackId, segmentId) => set((state) => {
     const newTracks = state.tracks.map(t => 
