@@ -46,7 +46,7 @@ export default function AdminSignIn() {
                 {status === 'loading' ? '...' : <ArrowRight className="h-5 w-5" />}
               </button>
             </div>
-            <p className="mt-3 flex items-center gap-2 text-xs text-zinc-500"><Mail className="h-3.5 w-3.5" /> Link expires in 15 minutes.</p>
+            <p className="mt-3 flex items-center gap-2 text-xs text-zinc-500"><Mail className="h-3.5 w-3.5" /> Link stays valid for 24 hours.</p>
             {status === 'error' && <p className="mt-3 text-sm text-red-400">The sign-in email could not be sent. Please try again.</p>}
           </form>
         )}

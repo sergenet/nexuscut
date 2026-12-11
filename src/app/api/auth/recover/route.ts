@@ -25,8 +25,14 @@ export async function POST(req: Request) {
     });
 
     // 2. Generate a secure token
+    // A day, not minutes. People open sign-in mail when they get to it — on the
+    // phone that is often the next morning — and a one-hour link that is already
+    // dead reads as a broken account. The app's Supabase OTP expiry is 86400s for
+    // the same reason, so both sign-in paths stay valid for the same length of
+    // time. A token is still single-use: verify deletes it on redemption.
+    const LINK_TTL_MS = 24 * 60 * 60 * 1000;
     const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+    const expiresAt = new Date(Date.now() + LINK_TTL_MS);
 
     // 3. Save token in database
     await prisma.magicLink.create({
@@ -67,7 +73,7 @@ export async function POST(req: Request) {
         <div style="font-family: Arial, sans-serif; max-w: 600px; margin: 0 auto; padding: 20px; background-color: #000; color: #fff; border-radius: 10px;">
           <h2 style="color: #39ff14;">Sign in to NexusCut</h2>
           <p style="color: #ccc; font-size: 16px;">Click the button below to securely sign in to your NexusCut account.</p>
-          <p style="color: #888; font-size: 14px;">This link will expire in 15 minutes.</p>
+          <p style="color: #888; font-size: 14px;">This link stays valid for 24 hours and works once.</p>
           <a href="${verifyUrl}" style="display: inline-block; padding: 12px 24px; background-color: #39ff14; color: #000; text-decoration: none; font-weight: bold; border-radius: 5px; margin-top: 20px;">
             Sign in to NexusCut
           </a>
