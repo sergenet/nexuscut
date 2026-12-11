@@ -87,6 +87,35 @@ def describe_commit_check(target, matched, seen):
     )
 
 
+def record_publish(target):
+    """Move the `live` tag onto the commit that has just been confirmed live.
+
+    The daily "Live version" workflow compares that tag with /api/version, so the
+    tag is the record of the last publish that actually took effect. It is moved
+    rather than added so there is exactly one answer to "what should be live?",
+    and it stays put when code is pushed without being published.
+    """
+    try:
+        git("tag", "-f", "live", target)
+        subprocess.run(
+            ["git", "-C", str(BASE_DIR), "push", "-f", "origin", "refs/tags/live"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip().splitlines()
+        print("   WARNING: could not record this publish as the 'live' tag on origin.")
+        if detail:
+            print(f"   {detail[-1]}")
+        print("   The site itself is live and correct. Only the daily drift check is")
+        print("   still comparing against the previous tag, so it may report drift until")
+        print(f"   this is fixed: git tag -f live {target[:7]} && git push -f origin refs/tags/live")
+        return False
+    print(f"   tag live -> {target[:7]} pushed to origin")
+    return True
+
+
 # `--check-live` answers "what is the site serving right now?" without touching
 # the server, so a deploy can be confirmed later and this check can be tested
 # against a stub by pointing LIVE_BASE_URL at it.
@@ -253,6 +282,9 @@ if not matched:
         TAR_PATH.unlink()
     print("The deploy was uploaded and built, but the live site could not be confirmed to be running it.")
     sys.exit(1)
+
+print("7a. Recording this publish...")
+record_publish(commit)
 
 print("7b. Checking the pages this deploy exists to serve...")
 req = urllib.request.Request(f"{LIVE_BASE_URL}/", headers={"User-Agent": "Mozilla/5.0"})

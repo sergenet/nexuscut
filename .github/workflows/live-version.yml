@@ -1,0 +1,42 @@
+name: Live version
+
+# One question, on a schedule: is the site serving the last publish?
+#
+# Publishing already proves the new version is live at that moment, but nothing
+# watches afterwards. A server reboot onto an older build, or a PM2 process that
+# silently kept the previous copy, would leave the site behind with no signal.
+#
+# The `live` tag is moved by deploy_vps_update.py only after a publish has been
+# confirmed live, so a mismatch here is real drift rather than "code pushed but
+# not published yet" -- which is a normal state and stays quiet.
+#
+# A failed run emails the repo owner the way any failed scheduled workflow does,
+# which is the flag. No secrets are used: the check only reads a public endpoint.
+on:
+  schedule:
+    # Daily, 06:17 UTC -- off the hour so it does not queue behind everyone
+    # else's cron jobs.
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-version
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The comparison needs the `live` tag, which a shallow clone omits.
+          fetch-depth: 0
+
+      - name: Compare the live site with the last published commit
+        run: bash scripts/check-live-version.sh
