@@ -55,6 +55,11 @@ export default function DeleteAccountPage() {
               Any file already saved to your own device or shared to another app. Deleting your account
               cannot reach those, and you would remove them on the device itself.
             </li>
+            <li>
+              A subscription bought in the app. It is billed by Google Play (or the App Store), not by us,
+              so deleting your account does not cancel it and you would keep being charged. Cancel it in
+              the store&apos;s subscription settings first.
+            </li>
           </ul>
 
           <h2>How long it takes</h2>
