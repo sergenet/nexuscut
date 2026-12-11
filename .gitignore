@@ -75,7 +75,14 @@ yarn-error.log*
 next-env.d.ts
 
 /src/generated/prisma
-*.dbpublic/temp/
+# Local SQLite databases. The old entry ran `*.db` into `public/temp/` with no
+# line break, so neither pattern ever matched and both dev databases were
+# committed.
+*.db
+public/temp/
+
+# Word's own lock files, left behind whenever a document is open
+~$*
 
 # local only - never commit
 .vps-password
