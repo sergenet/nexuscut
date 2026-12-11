@@ -1,7 +1,7 @@
 {
   "cli": {
     "version": ">= 20.5.1",
-    "appVersionSource": "remote"
+    "appVersionSource": "local"
   },
   "build": {
     "development": {
@@ -12,10 +12,20 @@
       "distribution": "internal"
     },
     "production": {
-      "autoIncrement": true
+      "autoIncrement": true,
+      "ios": {
+        "credentialsSource": "local"
+      }
     }
   },
   "submit": {
-    "production": {}
+    "production": {
+      "ios": {
+        "ascAppId": "6838459312",
+        "ascApiKeyPath": "C:/Users/Serge/bsf-keys/AuthKey_6UFTJ53674.p8",
+        "ascApiKeyId": "6UFTJ53674",
+        "ascApiKeyIssuerId": "d0eb378e-7d52-4a0c-8446-c6b8f017bf35"
+      }
+    }
   }
 }

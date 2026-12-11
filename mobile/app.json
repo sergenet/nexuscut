@@ -3,20 +3,32 @@
     "name": "NexusCut",
     "slug": "nexuscut",
     "scheme": "nexuscut",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#050b21"
+    },
     "userInterfaceStyle": "dark",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.sergenet.nexuscut",
-      "buildNumber": "1"
+      "buildNumber": "8",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
       "package": "com.sergenet.nexuscut",
-      "versionCode": 1,
+      "versionCode": 5,
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.CAMERA"
+      ],
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#050b21",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -29,7 +41,20 @@
     "plugins": [
       "expo-video",
       "./plugins/withAndroidReleaseSigning",
-      "./plugins/withAndroidGradleProperties"
-    ]
+      "./plugins/withAndroidGradleProperties",
+      "./plugins/withMailAppQueries",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Allow NexusCut to access your microphone to record voiceovers for your videos."
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "628f0714-0da3-4cd5-8f0d-2c0b874490d9"
+      }
+    },
+    "owner": "sergenet"
   }
 }
