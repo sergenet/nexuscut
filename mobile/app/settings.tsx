@@ -61,30 +61,76 @@ export default function Settings() {
     }
   };
 
-  const handleDeleteAccount = () => {
+  /**
+   * Where an existing plan can be cancelled: the store's own subscription screen
+   * for a purchase made here, the website's billing portal otherwise.
+   */
+  const openPlanManager = async (allowance: Awaited<ReturnType<typeof fetchExportAllowance>>) => {
+    if (allowance?.billingSource === 'revenuecat' && (await manageStoreSubscription())) return;
+    await Linking.openURL(`${apiBase() || 'https://nexuscut.io'}/account`);
+  };
+
+  /**
+   * Deleting the account is not a cancellation.
+   *
+   * The subscription lives with Google Play or Stripe, not with this account, so
+   * removing the account leaves the renewal running: the customer keeps being
+   * charged, and nothing is left holding the plan. That is worth stopping, but
+   * not by making deletion impossible — a store reviewer must be able to delete
+   * from inside the app, so "delete anyway" stays available after the warning.
+   */
+  const handleDeleteAccount = async () => {
+    const allowance = await fetchExportAllowance();
+
+    if (allowance?.isPro) {
+      const viaStore = allowance.billingSource === 'revenuecat';
+      Alert.alert(
+        'Subscription still active',
+        `Your plan was bought through ${
+          viaStore ? 'Google Play' : 'nexuscut.io'
+        }, and deleting your NexusCut account will not cancel it — you would keep being charged. Cancel it first, then delete the account.`,
+        [
+          { text: 'Manage subscription', onPress: () => void openPlanManager(allowance) },
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Delete anyway',
+            style: 'destructive',
+            onPress: () =>
+              Alert.alert(
+                'Delete without cancelling?',
+                `You will keep being charged by ${
+                  viaStore ? 'Google Play' : 'nexuscut.io'
+                } until you cancel the subscription yourself.`,
+                [
+                  { text: 'Keep my account', style: 'cancel' },
+                  { text: 'Delete', style: 'destructive', onPress: () => void performDeleteAccount() },
+                ]
+              ),
+          },
+        ]
+      );
+      return;
+    }
+
     Alert.alert(
       'Delete account?',
       'This permanently deletes your account and every project you saved to the cloud. It cannot be undone.',
       [
         { text: 'Cancel', style: 'cancel' },
-        { text: 'Delete', style: 'destructive', onPress: performDeleteAccount },
+        { text: 'Delete', style: 'destructive', onPress: () => void performDeleteAccount() },
       ]
     );
   };
 
   /**
-   * Send the customer to wherever their plan can be changed: the store's own
-   * subscription screen for a purchase made here, the website's billing portal
-   * for one bought on nexuscut.io. Only an account with no plan sees the paywall.
+   * Send the customer to wherever their plan can be changed. Only an account
+   * with no plan sees the paywall.
    */
   const handleManageSubscription = async () => {
     const allowance = await fetchExportAllowance();
 
-    if (allowance?.isPro && allowance.billingSource === 'revenuecat') {
-      if (await manageStoreSubscription()) return;
-    }
     if (allowance?.isPro) {
-      await Linking.openURL(`${apiBase() || 'https://nexuscut.io'}/account`);
+      await openPlanManager(allowance);
       return;
     }
     router.push('/paywall');
@@ -146,7 +192,7 @@ export default function Settings() {
               icon="trash"
               title={isDeleting ? 'Deleting account…' : 'Delete Account'}
               isToggle={false}
-              onPress={isDeleting ? undefined : handleDeleteAccount}
+              onPress={isDeleting ? undefined : () => void handleDeleteAccount()}
             />
           </View>
         </View>
