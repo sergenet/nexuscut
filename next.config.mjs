@@ -45,6 +45,14 @@ const nextConfig = {
       { source: '/blog/animated-captions-watch-time', destination: '/blog/caption-readability-guide', permanent: true },
       { source: '/blog/word-by-word-captions', destination: '/blog/caption-readability-guide', permanent: true },
       { source: '/blog/create-engaging-reels-ai', destination: '/blog/edit-vertical-videos-reels', permanent: true },
+      // The jump-cuts article links to itself without the /blog/ segment, so the
+      // link 404s. The href lives in CMS content, so it is caught here: this
+      // keeps the reader and the crawler on the real page. Remove once the
+      // article body is corrected in the CMS.
+      { source: '/how-to-create-jump-cuts', destination: '/blog/how-to-create-jump-cuts', permanent: true },
+      // Legacy / truncated URLs discovered in Google Search Console 404 report.
+      { source: '/creator-', destination: '/creator-challenge', permanent: true },
+      { source: '/products/online', destination: '/editor', permanent: true },
     ];
   },
   async headers() {
@@ -81,6 +89,20 @@ const nextConfig = {
       {
         source: '/',
         headers: [{ key: 'Link', value: '<https://nexuscut.io/>; rel="canonical"' }],
+      },
+      // Prevent Googlebot from reporting cache-busted favicon/icon URLs
+      // (e.g. /favicon.ico?favicon.<hash>.ico) under "Crawled - currently not indexed".
+      {
+        source: '/favicon.ico',
+        headers: [{ key: 'X-Robots-Tag', value: 'noindex' }],
+      },
+      {
+        source: '/icon.png',
+        headers: [{ key: 'X-Robots-Tag', value: 'noindex' }],
+      },
+      {
+        source: '/apple-icon.png',
+        headers: [{ key: 'X-Robots-Tag', value: 'noindex' }],
       },
     ];
   },
