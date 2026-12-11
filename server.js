@@ -18,7 +18,8 @@ app.prepare().then(() => {
   server.headersTimeout = 60 * 1000;
   server.keepAliveTimeout = 65 * 1000;
 
-  server.listen(3000, () => {
-    console.log('NexusCut is ready on http://localhost:3000');
+  const port = Number(process.env.PORT) || 3000;
+  server.listen(port, () => {
+    console.log(`NexusCut is ready on http://localhost:${port}`);
   });
 });

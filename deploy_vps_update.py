@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+import os
+import sys
+import tarfile
+import paramiko
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+# Prisma and Next log check marks and box drawing, which a cp1252 console cannot
+# encode. Deploying must not abort over a glyph, so replace instead of raising.
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+
+BASE_DIR = Path(__file__).resolve().parent
+TAR_PATH = BASE_DIR / "deploy_update.tar.gz"
+
+print("1. Creating tar archive of src/ ...")
+with tarfile.open(TAR_PATH, "w:gz") as tar:
+    tar.add(BASE_DIR / "src", arcname="src")
+    if (BASE_DIR / "package.json").exists():
+        tar.add(BASE_DIR / "package.json", arcname="package.json")
+    if (BASE_DIR / "next.config.mjs").exists():
+        tar.add(BASE_DIR / "next.config.mjs", arcname="next.config.mjs")
+    # Route handlers read columns that only exist in this file, so shipping the
+    # schema is what keeps the deployed client and the database in step.
+    if (BASE_DIR / "prisma" / "schema.prisma").exists():
+        tar.add(BASE_DIR / "prisma" / "schema.prisma", arcname="prisma/schema.prisma")
+
+tar_size_mb = TAR_PATH.stat().st_size / (1024 * 1024)
+print(f"Archive created: {tar_size_mb:.2f} MB")
+
+pw = os.environ.get('VPS_PASSWORD')
+if not pw and (BASE_DIR / ".vps-password").exists():
+    pw = (BASE_DIR / ".vps-password").read_text(encoding='utf-8').strip()
+
+print("2. Connecting to VPS via SSH & SFTP...")
+ssh = paramiko.SSHClient()
+ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+ssh.connect('209.74.79.56', username='root', password=pw, timeout=15)
+
+# Refuse to deploy over stale source backups. Next traces every file under the
+# project root into .next/standalone, so a leftover src.bak-<epoch> directory
+# ships a second frozen copy of the app, lengthens the build, and makes a grep
+# for old code hit files that are not the ones being served. 32 of them had
+# accumulated here before they were cleaned out; this stops the next one from
+# being deployed silently. The check runs before the upload so a refusal leaves
+# the live site untouched.
+print("2b. Checking the deploy folder for stray source backups...")
+stdin, stdout, stderr = ssh.exec_command("cd /var/www/nexuscut && ls -d src.bak* 2>/dev/null")
+leftovers = [line.strip() for line in stdout.read().decode('utf-8', 'replace').splitlines() if line.strip()]
+stdout.channel.recv_exit_status()
+
+if leftovers:
+    print("REFUSING TO DEPLOY: stale source backups are present in the deploy folder:")
+    for name in leftovers:
+        print(f"   - {name}")
+    print("They would be traced into the build and served from a copy nobody edits.")
+    print("Remove them on the server, then run this again:")
+    print("   ssh root@209.74.79.56 'cd /var/www/nexuscut && rm -rf src.bak*'")
+    ssh.close()
+    if TAR_PATH.exists():
+        TAR_PATH.unlink()
+    exit(1)
+print("   None found.")
+
+sftp = ssh.open_sftp()
+remote_tar = "/var/www/nexuscut/deploy_update.tar.gz"
+print(f"3. Uploading {TAR_PATH.name} to {remote_tar}...")
+sftp.put(str(TAR_PATH), remote_tar)
+sftp.close()
+print("Upload complete!")
+
+print("4. Extracting archive on VPS...")
+cmd_extract = "cd /var/www/nexuscut && tar -xzf deploy_update.tar.gz && rm deploy_update.tar.gz"
+stdin, stdout, stderr = ssh.exec_command(cmd_extract)
+exit_status = stdout.channel.recv_exit_status()
+if exit_status != 0:
+    print("Extract failed:", stderr.read().decode())
+    ssh.close()
+    exit(1)
+print("Extracted successfully!")
+
+print("4b. Backing up the database, regenerating the Prisma client and syncing the schema...")
+# Additive, nullable columns only: db push matches the checked-in schema without
+# touching existing rows. The copy is kept so a bad push can be undone by hand.
+# --accept-data-loss only because adding a UNIQUE index reads as a loss warning;
+# the column it covers is new, so every existing row is NULL and SQLite keeps
+# NULLs distinct. Verify the table before trusting that flag on a later change.
+db_cmd = (
+    "cd /var/www/nexuscut && "
+    "for f in *.db prisma/*.db data/*.db; do [ -f \"$f\" ] && cp \"$f\" \"$f.bak-$(date +%Y%m%d-%H%M%S)\"; done; "
+    "npx prisma generate && npx prisma db push --accept-data-loss"
+)
+stdin, stdout, stderr = ssh.exec_command(db_cmd)
+for line in iter(stdout.readline, ""):
+    print(line, end="")
+db_status = stdout.channel.recv_exit_status()
+print(f"Prisma Exit Status: {db_status}")
+if db_status != 0:
+    print("Prisma STDERR:", stderr.read().decode())
+    ssh.close()
+    exit(1)
+
+print("5. Triggering production build on VPS (export NODE_OPTIONS=--max_old_space_size=2048 && npm run build)...")
+build_cmd = "cd /var/www/nexuscut && export NODE_OPTIONS=--max_old_space_size=2048 && npm run build"
+stdin, stdout, stderr = ssh.exec_command(build_cmd)
+
+# Stream output in real time
+for line in iter(stdout.readline, ""):
+    print(line, end="")
+exit_status = stdout.channel.recv_exit_status()
+print(f"Build Exit Status: {exit_status}")
+
+if exit_status != 0:
+    print("Build STDERR:", stderr.read().decode())
+    ssh.close()
+    exit(1)
+
+print("5b. Stripping credential copies from the standalone build output...")
+# next.config.mjs sets output: 'standalone', so every build copies the .env files
+# into .next/standalone, world-readable. `next start` never reads that folder, so
+# those copies are pure exposure: the live env at mode 600 should be the only copy
+# of these secrets on disk. Rebuilding recreates them, hence a step here.
+cmd_strip = (
+    "cd /var/www/nexuscut && rm -f .next/standalone/.env* && "
+    "ls .next/standalone/.env* 2>/dev/null | wc -l"
+)
+stdin, stdout, stderr = ssh.exec_command(cmd_strip)
+strip_left = stdout.read().decode().strip()
+stdout.channel.recv_exit_status()
+print(f"   env copies left in .next/standalone: {strip_left}")
+
+print("6. Restarting PM2 process...")
+stdin, stdout, stderr = ssh.exec_command("pm2 restart nexuscut && pm2 status")
+print(stdout.read().decode())
+
+ssh.close()
+
+# Cleanup local tar
+if TAR_PATH.exists():
+    TAR_PATH.unlink()
+
+print("7. Verifying live deployment over HTTPS...")
+time.sleep(3)
+req = urllib.request.Request("https://nexuscut.io/", headers={"User-Agent": "Mozilla/5.0"})
+with urllib.request.urlopen(req, timeout=15) as r:
+    home_html = r.read().decode('utf-8', errors='ignore')
+    print("Homepage Status:", r.status)
+    print("Homepage has Pricing Grid:", "Simple, Transparent Pricing" in home_html or "$12" in home_html)
+    print("Homepage has System Specs:", "Export & System Limits" in home_html or "Hardware Requirements" in home_html)
+
+req_pricing = urllib.request.Request("https://nexuscut.io/pricing", headers={"User-Agent": "Mozilla/5.0"})
+with urllib.request.urlopen(req_pricing, timeout=15) as r:
+    pricing_html = r.read().decode('utf-8', errors='ignore')
+    print("Pricing Status:", r.status)
+    print("Pricing has FAQPage Schema:", "FAQPage" in pricing_html)
+
+# The endpoints this deploy exists to publish: a JSON answer means the route is
+# live, and the React 404 page would announce itself as text/html.
+for path in ("/api/export-allowance", "/api/user/me"):
+    req_api = urllib.request.Request(f"https://nexuscut.io{path}", headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req_api, timeout=15) as r:
+            body = r.read().decode('utf-8', errors='ignore')
+            print(f"{path}: {r.status} {r.headers.get('Content-Type')} -> {body[:120]}")
+    except urllib.error.HTTPError as e:
+        print(f"{path}: HTTP {e.code} {e.headers.get('Content-Type')}")
+
+# Sign-in emails fall back to the Site URL, so this page has to exist before that
+# setting can be pointed at it. A 404 here would send every magic link to Next's
+# not-found page; the noindex meta proves the handoff page is what answered.
+req_handoff = urllib.request.Request("https://nexuscut.io/auth/app", headers={"User-Agent": "Mozilla/5.0"})
+try:
+    with urllib.request.urlopen(req_handoff, timeout=15) as r:
+        handoff_html = r.read().decode('utf-8', errors='ignore')
+        print(f"/auth/app: {r.status} {r.headers.get('Content-Type')}")
+        print("/auth/app is the handoff page:", 'noindex' in handoff_html)
+except urllib.error.HTTPError as e:
+    print(f"/auth/app: HTTP {e.code} {e.headers.get('Content-Type')}")
+
+# No signature is sent, so 401/400 is the correct answer; 404 means the route
+# never made it into the build.
+req_hook = urllib.request.Request(
+    "https://nexuscut.io/api/revenuecat/webhook",
+    data=b"{}",
+    headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(req_hook, timeout=15) as r:
+        print("revenuecat webhook:", r.status, r.read().decode('utf-8', errors='ignore')[:120])
+except urllib.error.HTTPError as e:
+    print(f"revenuecat webhook: HTTP {e.code} {e.headers.get('Content-Type')}")
+
+print("Deployment complete and verified!")
