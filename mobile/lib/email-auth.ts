@@ -16,8 +16,9 @@ import { supabase } from './supabase';
  *     the allow-list, and on any device that ignores a custom scheme (Gmail's
  *     in-app browser, a desktop), Supabase redirects here instead, and that page
  *     forwards the session to `nexuscut://auth`
- *   - optionally add `{{ .Token }}` to the Magic Link email template so the email
- *     also shows a 6-digit code for people whose mail app blocks app links
+ *   - the Magic Link email template includes `{{ .Token }}`, so the email carries
+ *     an 8-digit code as well as the link for people whose mail app blocks app
+ *     links; the code is verified with `verifyOtp({ type: 'email' })`
  */
 
 /** The app's own scheme, registered in app.json. */
@@ -62,6 +63,13 @@ const friendly = (message: string): string => {
   }
   if (lower.includes('network') || lower.includes('fetch')) {
     return 'Could not reach the sign-in service. Check your connection.';
+  }
+  // A 500 from the mail server arrives as a serialised response, not a sentence:
+  // `{"status":500,"statusText":"","redirected":false,"url":"..."}`. Showing
+  // that to a customer is noise, and it usually means the address cannot receive
+  // mail (a typo in the domain, for instance), so say the useful thing instead.
+  if (lower.includes('error sending') || lower.includes('unexpected_failure') || message.trimStart().startsWith('{')) {
+    return 'We could not email that address. Check it for a typo — especially the part after the @ — and try again.';
   }
   return message;
 };

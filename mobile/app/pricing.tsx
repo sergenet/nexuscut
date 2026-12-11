@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Dimensions } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Dimensions, Image } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -18,6 +18,7 @@ export default function PricingPage() {
       <View style={styles.header}>
         <TouchableOpacity style={styles.backBtn} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={24} color="#fff" />
+          <Image source={require('../assets/logo.png')} style={{ width: 28, height: 28, borderRadius: 7 }} />
           <Text style={styles.logoText}>NexusCut</Text>
         </TouchableOpacity>
       </View>

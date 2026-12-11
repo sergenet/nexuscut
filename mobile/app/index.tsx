@@ -1,7 +1,8 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Dimensions, Platform } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Dimensions, Platform, Image } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useEditorStore } from '../store/useEditorStore';
 
 const { width } = Dimensions.get('window');
 
@@ -9,6 +10,20 @@ export default function LandingPage() {
   const router = useRouter();
 
   const handleStartEditing = () => {
+    router.push('/editor');
+  };
+
+  // The account sheet lives in the editor; open it on arrival so signing in is
+  // not something you have to go hunting for behind another screen.
+  const handleSignIn = () => {
+    router.push('/editor?login=1');
+  };
+
+  // "Watch Demo" used to be a button with an empty handler. Loading the demo
+  // project is what the editor's Demo button does, so do exactly that and open
+  // the editor on it.
+  const handleWatchDemo = () => {
+    useEditorStore.getState().loadDemoProject();
     router.push('/editor');
   };
 
@@ -20,10 +35,16 @@ export default function LandingPage() {
     <View style={styles.container}>
       {/* Header */}
       <View style={styles.header}>
-        <Text style={styles.logoText}>NexusCut</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+          <Image source={require('../assets/logo.png')} style={{ width: 34, height: 34, borderRadius: 9 }} />
+          <Text style={styles.logoText}>NexusCut</Text>
+        </View>
         <View style={styles.headerNav}>
           <TouchableOpacity style={styles.navLink} onPress={handlePricing}>
             <Text style={styles.navText}>Pricing</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.navLink} onPress={handleSignIn}>
+            <Text style={styles.navText}>Sign in</Text>
           </TouchableOpacity>
           <TouchableOpacity style={styles.headerBtn} onPress={handleStartEditing}>
             <Text style={styles.headerBtnText}>Start Free</Text>
@@ -49,7 +70,7 @@ export default function LandingPage() {
               <Text style={styles.ctaText}>Start Editing Free</Text>
               <Ionicons name="arrow-forward" size={20} color="#000" />
             </TouchableOpacity>
-            <TouchableOpacity style={styles.secondaryBtn} onPress={() => {}}>
+            <TouchableOpacity style={styles.secondaryBtn} onPress={handleWatchDemo}>
               <Text style={styles.secondaryBtnText}>Watch Demo</Text>
               <Ionicons name="play-circle-outline" size={20} color="#fff" />
             </TouchableOpacity>
@@ -103,10 +124,11 @@ const styles = StyleSheet.create({
     padding: 24, borderBottomWidth: 1, borderColor: '#1A1A1A', backgroundColor: 'rgba(15,15,15,0.9)', zIndex: 10,
   },
   logoText: { color: '#fff', fontSize: 24, fontWeight: '900', letterSpacing: -0.5 },
-  headerNav: { flexDirection: 'row', alignItems: 'center', gap: 24 },
+  // Three items have to share a phone-width header now that Sign in is here.
+  headerNav: { flexDirection: 'row', alignItems: 'center', gap: 14 },
   navLink: {},
-  navText: { color: '#a1a1aa', fontSize: 16, fontWeight: '600' },
-  headerBtn: { backgroundColor: '#18181b', paddingHorizontal: 16, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: '#27272a' },
+  navText: { color: '#a1a1aa', fontSize: 15, fontWeight: '600' },
+  headerBtn: { backgroundColor: '#18181b', paddingHorizontal: 14, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: '#27272a' },
   headerBtnText: { color: '#fff', fontWeight: '600', fontSize: 14 },
   scroll: { flex: 1, width: '100%' },
   scrollContent: { flexGrow: 1, alignItems: 'center', paddingBottom: 64 },

@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { View, Text, StyleSheet, TextInput, TouchableOpacity, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, TextInput, TouchableOpacity, ActivityIndicator, Linking, Platform } from 'react-native';
+import * as IntentLauncher from 'expo-intent-launcher';
 import { requestEmailCode, verifyEmailCode } from '../lib/email-auth';
 
 /**
@@ -7,14 +8,80 @@ import { requestEmailCode, verifyEmailCode } from '../lib/email-auth';
  *
  * No password is created: the first email signs them into the account they
  * already have, so one plan and one history cover the app and the website.
+ *
+ * The email carries a sign-in LINK and a code, because the project sends auth
+ * mail through its own SMTP server and the Magic Link template includes
+ * `{{ .Token }}`. The link is still the primary action: tapping it opens this
+ * app already signed in, while the code exists for people whose mail app will
+ * not hand a link to the app. The code field therefore stays behind "Enter a
+ * code instead" — it is a fallback, not the expected path.
  */
+
+/**
+ * Hand the customer to their mail app, on the inbox rather than a blank draft.
+ *
+ * Two Android facts shape this. `mailto:` always reaches the right app, but it
+ * opens a NEW MESSAGE draft — the customer then has to back out to find the
+ * email, which reads as a broken button. Meanwhile there is no public
+ * "default mail app" query, and `CATEGORY_APP_EMAIL` only offers the apps that
+ * registered for it (Yahoo Mail, for one, does not), so a chooser can omit the
+ * very app the customer uses.
+ *
+ * The domain of the address they are signing in with settles it: a @yahoo.com
+ * customer's mail app is Yahoo Mail, a @gmail.com customer's is Gmail. Launching
+ * that app's own launcher activity lands on its inbox. Anything else falls back
+ * to `mailto:` and the system default.
+ *
+ * An earlier version sent an `intent://...;end` URI. Android only understands
+ * those through `Intent.parseUri`, which the React Native bridge never calls,
+ * so the URL resolved to nothing and the button was inert — it must never go
+ * back.
+ */
+const MAIL_APP_PACKAGES: { domains: string[]; packageName: string }[] = [
+  { domains: ['gmail.com', 'googlemail.com'], packageName: 'com.google.android.gm' },
+  { domains: ['yahoo.com', 'ymail.com', 'rocketmail.com'], packageName: 'com.yahoo.mobile.client.android.mail' },
+  { domains: ['outlook.com', 'hotmail.com', 'live.com', 'msn.com'], packageName: 'com.microsoft.office.outlook' },
+];
+
+/** True when a mail app took the request. */
+async function openMailApp(email: string): Promise<boolean> {
+  if (Platform.OS === 'android') {
+    const domain = email.trim().toLowerCase().split('@')[1] ?? '';
+    const known = MAIL_APP_PACKAGES.find(app => app.domains.includes(domain));
+
+    if (known) {
+      try {
+        // openApplication launches the app's own launcher activity — the same one
+        // its home-screen icon fires — so it opens on the inbox, not a draft.
+        // It throws when the app is missing or not visible to us; that visibility
+        // is declared in plugins/withMailAppQueries.js.
+        IntentLauncher.openApplication(known.packageName);
+        return true;
+      } catch {
+        // Not installed here (or hidden): fall back to the system default.
+      }
+    }
+  }
+
+  const fallbacks = Platform.OS === 'ios' ? ['message://', 'mailto:'] : ['mailto:'];
+  for (const url of fallbacks) {
+    try {
+      await Linking.openURL(url);
+      return true;
+    } catch {
+      // Not handled on this device: try the next shape.
+    }
+  }
+  return false;
+}
+
 export default function EmailSignIn({ onSignedIn }: { onSignedIn?: () => void | Promise<void> }) {
-  const [step, setStep] = useState<'email' | 'code'>('email');
+  const [step, setStep] = useState<'email' | 'sent' | 'code'>('email');
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [mailAppMissing, setMailAppMissing] = useState(false);
 
   const sendCode = async () => {
     if (busy) return;
@@ -27,10 +94,7 @@ export default function EmailSignIn({ onSignedIn }: { onSignedIn?: () => void | 
       setError(outcome.message);
       return;
     }
-    setMessage(
-      `Check ${email.trim().toLowerCase()}. That email is your account — if you are new here, signing in creates one, with no password to remember.`
-    );
-    setStep('code');
+    setStep('sent');
   };
 
   const submitCode = async () => {
@@ -50,13 +114,13 @@ export default function EmailSignIn({ onSignedIn }: { onSignedIn?: () => void | 
   return (
     <View style={styles.card}>
       <Text style={styles.title}>Sign in with your email</Text>
-      <Text style={styles.hint}>
-        Use the address you use on nexuscut.io. We email a one-time code — no new password to remember, and
-        your plan works in both places.
-      </Text>
 
-      {step === 'email' ? (
+      {step === 'email' && (
         <>
+          <Text style={styles.hint}>
+            Use the address you use on nexuscut.io. We email you a sign-in link — tapping it opens this app
+            already signed in, and your plan works in both places.
+          </Text>
           <TextInput
             style={styles.input}
             placeholder="you@example.com"
@@ -73,15 +137,55 @@ export default function EmailSignIn({ onSignedIn }: { onSignedIn?: () => void | 
             {busy ? (
               <ActivityIndicator color="#022c22" />
             ) : (
-              <Text style={styles.buttonText}>Email me a sign-in code</Text>
+              <Text style={styles.buttonText}>Email me a sign-in link</Text>
             )}
           </TouchableOpacity>
         </>
-      ) : (
+      )}
+
+      {step === 'sent' && (
         <>
+          <Text style={styles.sentTitle}>Check your email</Text>
+          <Text style={styles.hint}>
+            We sent a sign-in link to {email.trim().toLowerCase()}. Open it on this phone and tap the link —
+            the app opens by itself, already signed in.
+          </Text>
+          <TouchableOpacity
+            style={styles.button}
+            onPress={async () => setMailAppMissing(!(await openMailApp(email)))}
+            activeOpacity={0.85}
+          >
+            <Text style={styles.buttonText}>Open my email</Text>
+          </TouchableOpacity>
+          {mailAppMissing && (
+            <Text style={styles.hint}>
+              This device did not accept the request. Open your mail app from the home screen — the
+              link will still work.
+            </Text>
+          )}
+          <View style={styles.linkRow}>
+            <TouchableOpacity onPress={() => { setStep('code'); setError(null); }}>
+              <Text style={styles.link}>Enter a code instead</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={sendCode} disabled={busy}>
+              <Text style={styles.link}>Send again</Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={styles.hint}>
+            The email has both the link and a code. Use whichever is easier — each works once, and both
+            stay valid for a day.
+          </Text>
+        </>
+      )}
+
+      {step === 'code' && (
+        <>
+          <Text style={styles.hint}>
+            Enter the code shown in the sign-in email, under the button.
+          </Text>
           <TextInput
             style={[styles.input, styles.codeInput]}
-            placeholder="6-digit code"
+            placeholder="Code from the email"
             placeholderTextColor="#71717a"
             value={code}
             onChangeText={setCode}
@@ -94,21 +198,16 @@ export default function EmailSignIn({ onSignedIn }: { onSignedIn?: () => void | 
             {busy ? <ActivityIndicator color="#022c22" /> : <Text style={styles.buttonText}>Sign in</Text>}
           </TouchableOpacity>
           <View style={styles.linkRow}>
+            <TouchableOpacity onPress={() => { setStep('sent'); setCode(''); setError(null); }}>
+              <Text style={styles.link}>Use the link instead</Text>
+            </TouchableOpacity>
             <TouchableOpacity onPress={() => { setStep('email'); setCode(''); setError(null); }}>
               <Text style={styles.link}>Change email</Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={sendCode} disabled={busy}>
-              <Text style={styles.link}>Send a new code</Text>
-            </TouchableOpacity>
           </View>
-          <Text style={styles.hint}>
-            Tap the link in the email if it is easier — it opens this app. If the email shows a code, enter it
-            above.
-          </Text>
         </>
       )}
 
-      {message && <Text style={styles.message}>{message}</Text>}
       {error && <Text style={styles.error}>{error}</Text>}
     </View>
   );
@@ -127,6 +226,11 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 16,
     fontWeight: '700',
+  },
+  sentTitle: {
+    color: '#fff',
+    fontSize: 15,
+    fontWeight: '800',
   },
   hint: {
     color: '#a1a1aa',
@@ -170,11 +274,6 @@ const styles = StyleSheet.create({
     color: '#10b981',
     fontSize: 13,
     fontWeight: '600',
-  },
-  message: {
-    color: '#a1a1aa',
-    fontSize: 12,
-    lineHeight: 17,
   },
   error: {
     color: '#fbbf24',
