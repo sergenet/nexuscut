@@ -34,11 +34,14 @@ export default function SegmentItem({ segment }: SegmentItemProps) {
 
   const isSelected = selectedSegmentId === segment.id;
 
+  const visualWidth = Math.max(14, width - 2);
+  const showTrimHandles = isSelected && visualWidth >= 36;
+
   const style: React.CSSProperties = {
-    width: `${width}px`,
+    width: `${visualWidth}px`,
     left: `${left}px`,
     transform: transform ? `translate3d(${transform.x}px, ${transform.y}px, 0)` : undefined,
-    zIndex: isDragging ? 50 : isSelected ? 10 : 1,
+    zIndex: isDragging ? 50 : isSelected ? 30 : 1,
     opacity: isDragging ? 0.8 : 1,
   };
 
@@ -52,14 +55,13 @@ export default function SegmentItem({ segment }: SegmentItemProps) {
       onClick={(e) => {
         e.stopPropagation();
         selectSegment(segment.id);
-        window.dispatchEvent(new CustomEvent('segment_tapped', { detail: segment.id }));
+        window.dispatchEvent(new CustomEvent('segment_tapped', { detail: { id: segment.id, type: segment.type } }));
       }}
       aria-label={`${segment.name || segment.type} clip. Tap to select.`}
       className={`group absolute rounded-md shadow-md flex items-center px-2 cursor-grab active:cursor-grabbing hover:brightness-110 transition-[filter,box-shadow] touch-manipulation select-none ${segment.type === 'audio' ? 'top-1 h-14 md:top-2 md:h-10' : 'top-2 h-10'} ${bgColors[segment.type]} ${
-        isSelected ? 'ring-2 ring-white ring-offset-2 ring-offset-black z-20' : 'border border-white/10'
+        isSelected ? 'ring-2 ring-white ring-offset-2 ring-offset-black' : 'border border-white/10'
       }`}
     >
-      {segment.type === 'audio' && <span className="pointer-events-auto absolute left-1/2 top-1/2 z-0 h-14 w-11 -translate-x-1/2 -translate-y-1/2 rounded-lg md:hidden" aria-hidden="true" />}
       {segment.type === 'video' && segment.src && (
         <VideoThumbnails src={segment.src} duration={segment.duration} width={width} />
       )}
@@ -68,17 +70,19 @@ export default function SegmentItem({ segment }: SegmentItemProps) {
         {segment.type === 'text' ? segment.text : `${segment.name || segment.type} clip`}
       </div>
       
-      {/* Delete button (visible on hover or when selected) */}
-      <button 
-        onClick={(e) => {
-          e.stopPropagation();
-          useEditorStore.getState().removeSegment(segment.trackId, segment.id);
-        }}
-        className={`absolute -top-1 -right-1 min-h-9 min-w-9 md:min-h-0 md:min-w-0 p-2 md:p-1 bg-black rounded-full border border-neutral-700 text-neutral-300 hover:text-rose-400 hover:bg-neutral-900 transition-colors z-50 ${isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
-        title="Delete Clip"
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-      </button>
+      {/* Delete badge: only interactive when selected so unselected clips never steal taps from tiny neighbors */}
+      {isSelected && (
+        <button 
+          onClick={(e) => {
+            e.stopPropagation();
+            useEditorStore.getState().removeSegment(segment.trackId, segment.id);
+          }}
+          className="hidden md:flex items-center justify-center absolute -top-1 -right-1 p-1 bg-black rounded-full border border-neutral-700 text-neutral-300 hover:text-rose-400 hover:bg-neutral-900 transition-colors z-50"
+          title="Delete Clip"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      )}
 
       {/* Transition Block (if any) */}
       {segment.transitionOut && (
@@ -107,35 +111,75 @@ export default function SegmentItem({ segment }: SegmentItemProps) {
         </div>
       )}
 
-      {/* Handles for resizing */}
-      <div className="absolute left-0 w-2 h-full cursor-ew-resize hover:bg-white/20 opacity-0 hover:opacity-100 transition-opacity" />
-      <div 
-        onPointerDown={(e) => {
-          e.stopPropagation();
-          const startX = e.clientX;
-          const startDuration = segment.duration;
-          
-          const handlePointerMove = (moveEvent: PointerEvent) => {
-            const deltaX = moveEvent.clientX - startX;
-            const deltaSeconds = deltaX / useEditorStore.getState().zoomLevel;
-            const newDuration = Math.max(0.5, startDuration + deltaSeconds);
-            
-            updateSegment(segment.trackId, segment.id, {
-              duration: newDuration,
-              end: segment.start + newDuration
-            });
-          };
+      {/* Handles for resizing: only active on selected clips wide enough not to swallow taps */}
+      {showTrimHandles && (
+        <>
+          <div 
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              const startX = e.clientX;
+              const startDuration = segment.duration;
+              const startLeft = segment.start;
+              const initialSourceStart = segment.sourceStart ?? 0;
+              
+              const handlePointerMove = (moveEvent: PointerEvent) => {
+                const deltaX = moveEvent.clientX - startX;
+                const deltaSeconds = deltaX / useEditorStore.getState().zoomLevel;
+                const maxDelta = startDuration - 0.3;
+                const clampedDelta = Math.min(maxDelta, deltaSeconds);
+                const newDuration = Math.max(0.3, startDuration - clampedDelta);
+                const newStart = Math.max(0, startLeft + clampedDelta);
+                const newSourceStart = Math.max(0, initialSourceStart + clampedDelta);
+                
+                updateSegment(segment.trackId, segment.id, {
+                  start: newStart,
+                  duration: newDuration,
+                  end: newStart + newDuration,
+                  sourceStart: newSourceStart
+                });
+              };
 
-          const handlePointerUp = () => {
-            window.removeEventListener('pointermove', handlePointerMove);
-            window.removeEventListener('pointerup', handlePointerUp);
-          };
+              const handlePointerUp = () => {
+                window.removeEventListener('pointermove', handlePointerMove);
+                window.removeEventListener('pointerup', handlePointerUp);
+              };
 
-          window.addEventListener('pointermove', handlePointerMove);
-          window.addEventListener('pointerup', handlePointerUp);
-        }}
-        className="absolute right-0 w-3 h-full cursor-ew-resize hover:bg-white/40 opacity-0 hover:opacity-100 transition-opacity bg-white/20 z-40" 
-      />
+              window.addEventListener('pointermove', handlePointerMove);
+              window.addEventListener('pointerup', handlePointerUp);
+            }}
+            className="absolute left-0 w-3 h-full cursor-ew-resize hover:bg-white/40 opacity-0 hover:opacity-100 transition-opacity bg-white/20 z-40" 
+            title="Drag to trim start"
+          />
+          <div 
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              const startX = e.clientX;
+              const startDuration = segment.duration;
+              
+              const handlePointerMove = (moveEvent: PointerEvent) => {
+                const deltaX = moveEvent.clientX - startX;
+                const deltaSeconds = deltaX / useEditorStore.getState().zoomLevel;
+                const newDuration = Math.max(0.3, startDuration + deltaSeconds);
+                
+                updateSegment(segment.trackId, segment.id, {
+                  duration: newDuration,
+                  end: segment.start + newDuration
+                });
+              };
+
+              const handlePointerUp = () => {
+                window.removeEventListener('pointermove', handlePointerMove);
+                window.removeEventListener('pointerup', handlePointerUp);
+              };
+
+              window.addEventListener('pointermove', handlePointerMove);
+              window.addEventListener('pointerup', handlePointerUp);
+            }}
+            className="absolute right-0 w-3 h-full cursor-ew-resize hover:bg-white/40 opacity-0 hover:opacity-100 transition-opacity bg-white/20 z-40" 
+            title="Drag to trim end"
+          />
+        </>
+      )}
     </div>
   );
 }

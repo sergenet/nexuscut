@@ -18,7 +18,7 @@ type Transition = { type: string; duration?: number };
 type ActiveSegment = { start: number; end: number; sourceStart?: number; fileIndex?: number; volume?: number; transitionOut?: Transition; visualEffect?: string };
 type Caption = { text?: string; emoji?: string; start: number; end: number; x?: number; y?: number; color?: string; fontSize?: number; fontFamily?: string; bold?: boolean; italic?: boolean; textAlign?: string; letterSpacing?: number; lineHeight?: number; textShadow?: boolean; shadowColor?: string; shadowBlur?: number; outlineWidth?: number; outlineColor?: string; isTitle?: boolean; style?: string; retentionWords?: string[]; activeWordIndex?: number };
 type BrollSegment = { videoUrl?: string; start: number; end: number };
-type AudioEffect = { fileIndex?: number; url?: string; start: number; volume?: number };
+type AudioEffect = { fileIndex?: number; url?: string; start: number; duration?: number; sourceStart?: number; volume?: number };
 type BrollPath = { path: string; start: number; end: number };
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -178,13 +178,41 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const busboy = Busboy({ headers: req.headers, limits: { fieldSize: 10 * 1024 * 1024 } });
       const fields: Record<string, string> = {};
       const files: Record<string, string[]> = {};
+      const writePromises: Promise<void>[] = [];
+      let bytesReceived = 0;
+      let settled = false;
+
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        console.error('Export upload parse failed:', {
+          message: errorMessage(err),
+          contentLength: req.headers['content-length'],
+          bytesReceived,
+          contentType: req.headers['content-type'],
+        });
+        reject(err);
+      };
+
+      req.on('data', (chunk: Buffer) => {
+        bytesReceived += chunk.length;
+      });
+      req.on('aborted', () => fail(new Error('Upload was interrupted before finishing. Please keep NexusCut open and try exporting again.')));
+      req.on('error', fail);
 
       busboy.on('file', (name, file) => {
         // Field names are client-controlled; keep them filesystem-safe so a
         // crafted multipart request can never write outside the temp dir.
         const safeName = String(name).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'upload';
-        const saveTo = path.join(os.tmpdir(), `${safeName}-${Date.now()}`);
-        file.pipe(fs.createWriteStream(saveTo));
+        const saveTo = path.join(os.tmpdir(), `${safeName}-${Date.now()}-${randomUUID().slice(0, 8)}`);
+        const outStream = fs.createWriteStream(saveTo);
+        writePromises.push(
+          new Promise<void>((resWrite, rejWrite) => {
+            outStream.on('finish', () => resWrite());
+            outStream.on('error', rejWrite);
+          })
+        );
+        file.pipe(outStream);
         if (!files[name]) files[name] = [];
         files[name].push(saveTo);
       });
@@ -193,8 +221,16 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         fields[name] = val;
       });
 
-      busboy.on('finish', () => resolve({ fields, files }));
-      busboy.on('error', reject);
+      busboy.on('finish', () => {
+        Promise.all(writePromises)
+          .then(() => {
+            if (settled) return;
+            settled = true;
+            resolve({ fields, files });
+          })
+          .catch(fail);
+      });
+      busboy.on('error', fail);
       req.pipe(busboy);
     });
 
@@ -356,7 +392,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const brollSegments = (JSON.parse(brollSegmentsStr || '[]') as BrollSegment[])
       .map((b) => ({ ...b, start: num(b.start, 0), end: num(b.end, 0) }));
     const audioFx = (JSON.parse(audioFxStr || '[]') as AudioEffect[])
-      .map((fx) => ({ ...fx, start: num(fx.start, 0), volume: clampNum(fx.volume, 1, 0, 2) }));
+      .map((fx) => ({
+        ...fx,
+        start: num(fx.start, 0),
+        duration: fx.duration !== undefined ? Math.max(0.05, num(fx.duration, 0)) : undefined,
+        sourceStart: Math.max(0, num(fx.sourceStart, 0)),
+        volume: clampNum(fx.volume, 1, 0, 2),
+      }));
 
     // Build a proper source-time to export-time mapping.
     // Each segment in the timeline has a source range (sourceStart..sourceEnd) that maps to
@@ -589,7 +631,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
 
     // Add Audio FX inputs
-    const audioFxIdxs: { idx: number, start: number, volume?: number }[] = [];
+    const audioFxIdxs: { idx: number, start: number, duration?: number, sourceStart?: number, volume?: number }[] = [];
     const bundledAudioFx: Record<string, string> = {
       '/sounds/whoosh.wav': 'whoosh.wav',
       '/sounds/pop.wav': 'pop.wav',
@@ -603,7 +645,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         const fxPath = uploadedAudioPath || path.join(process.cwd(), 'public', 'sounds', bundledName!);
         if (fs.existsSync(/* turbopackIgnore: true */ fxPath)) {
           inputArgs.push('-i', fxPath);
-          audioFxIdxs.push({ idx: inputIndex++, start: fx.start, volume: fx.volume });
+          audioFxIdxs.push({ idx: inputIndex++, start: fx.start, duration: fx.duration, sourceStart: fx.sourceStart, volume: fx.volume });
         }
       }
     });
@@ -778,9 +820,19 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
 
     audioFxIdxs.forEach((fx, i) => {
-      const delayMs = Math.round(fx.start * 1000);
+      const delayMs = Math.max(0, Math.round(fx.start * 1000));
       const vol = fx.volume !== undefined ? fx.volume : 1.0;
-      filterGraph.push(`[${fx.idx}:a]volume=${vol},adelay=${delayMs}|${delayMs}[cust_sfx${i}]`);
+      const trimParts: string[] = [];
+      const ss = fx.sourceStart && fx.sourceStart > 0 ? fx.sourceStart : 0;
+      if (ss > 0 || (fx.duration && fx.duration > 0)) {
+        const atrimArgs = [
+          `start=${ss.toFixed(3)}`,
+          ...(fx.duration && fx.duration > 0 ? [`duration=${fx.duration.toFixed(3)}`] : []),
+        ];
+        trimParts.push(`atrim=${atrimArgs.join(':')}`, 'asetpts=PTS-STARTPTS');
+      }
+      const chain = [...trimParts, `volume=${vol}`, `adelay=${delayMs}|${delayMs}`].join(',');
+      filterGraph.push(`[${fx.idx}:a]${chain}[cust_sfx${i}]`);
       audioMixInputs += `[cust_sfx${i}]`;
       numAudioInputs++;
     });

@@ -1,17 +1,21 @@
-import React, { useEffect, useRef } from 'react';
-import { TrackSegment } from '@/store/useEditorStore';
+import React, { useEffect, useRef, useState } from 'react';
+import { TrackSegment, useEditorStore } from '@/store/useEditorStore';
+import { getPlaybackAudioContext, loadDecodedAudioBuffer } from '@/lib/webAudioPlayer';
 
 interface TrackVideoProps {
   activeVideo: TrackSegment;
+  currentTime: number;
+  isPlaying: boolean;
   isMuted: boolean;
   frameMode: 'fit' | 'fill';
   onDurationResolved?: (duration: number) => void;
 }
 
-export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVideoProps>(({ activeVideo, isMuted, frameMode, onDurationResolved }, ref) => {
+export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVideoProps>(({ activeVideo, currentTime, isPlaying, isMuted, frameMode, onDurationResolved }, ref) => {
   const localRef = useRef<HTMLVideoElement>(null);
   const onDurationResolvedRef = useRef(onDurationResolved);
   const lastResolvedRef = useRef<string | null>(null);
+  const recoveredSrcRef = useRef<string | null>(null);
 
   useEffect(() => {
     onDurationResolvedRef.current = onDurationResolved;
@@ -25,11 +29,27 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
     };
   }, []);
 
-  useEffect(() => {
-    if (localRef.current && activeVideo.src) {
-      localRef.current.load();
-    }
-  }, [activeVideo.src]);
+  // Self-heal if iOS Safari evicts a blob: URL from memory: recreate a typed
+  // ObjectURL from the in-memory File in mediaLibrary so the canvas never stays blank.
+  const handleVideoError = React.useCallback(() => {
+    const failedSrc = activeVideo.src;
+    if (!failedSrc || recoveredSrcRef.current === failedSrc) return;
+    recoveredSrcRef.current = failedSrc;
+    const state = useEditorStore.getState();
+    const match = state.mediaLibrary.find(
+      (item) => item.file && (item.url === failedSrc || (activeVideo.name && item.name === activeVideo.name))
+    );
+    if (!match?.file) return;
+    const rawFile = match.file;
+    const typedFile = !rawFile.type ? new File([rawFile], rawFile.name || 'video.mp4', { type: 'video/mp4' }) : rawFile;
+    const freshUrl = URL.createObjectURL(typedFile);
+    state.setMediaLibrary(
+      state.mediaLibrary.map((item) => (item.id === match.id ? { ...item, file: typedFile, url: freshUrl } : item))
+    );
+    state.tracks.forEach((t) => {
+      state.updateAllSegments(t.id, { src: freshUrl }, (s) => s.src === failedSrc);
+    });
+  }, [activeVideo.name, activeVideo.src]);
 
   const handleRef = React.useCallback((el: HTMLVideoElement | null) => {
     localRef.current = el;
@@ -47,6 +67,74 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
     lastResolvedRef.current = key;
     onDurationResolvedRef.current(duration);
   }, [activeVideo.id, activeVideo.src]);
+
+  const expectedOffset = Math.max(0, currentTime - (activeVideo.start || 0) + (activeVideo.sourceStart || 0));
+  const expectedVol = isMuted ? 0 : Math.min(1, Math.max(0, activeVideo.volume ?? 1));
+  // On iOS Safari HTMLMediaElement.volume is read-only; only .muted actually mutes playback.
+  const effectiveMuted = isMuted || expectedVol === 0;
+
+  // Sync position immediately when video metadata is loaded
+  const syncPositionOnReady = React.useCallback(() => {
+    reportDuration();
+    const el = localRef.current;
+    if (!el) return;
+    if (el.paused) {
+      // On iOS Safari, nudging currentTime to 0.001 when parked at 0 forces
+      // the hardware decoder to paint the first frame instead of a black box.
+      const targetOffset = expectedOffset === 0 && el.duration > 0.01 ? 0.001 : expectedOffset;
+      if (Math.abs(el.currentTime - targetOffset) > 0.04 || (expectedOffset === 0 && el.currentTime === 0)) {
+        try {
+          el.currentTime = targetOffset;
+        } catch {}
+      }
+    }
+    if (isPlaying && el.paused) {
+      el.play().catch(e => console.log('Video play after metadata prevented', e));
+    }
+  }, [expectedOffset, isPlaying, reportDuration]);
+
+  // Main video playback and seek synchronizer
+  useEffect(() => {
+    const el = localRef.current;
+    if (!el) return;
+
+    el.muted = effectiveMuted;
+    if (el.volume !== expectedVol) {
+      try {
+        el.volume = expectedVol;
+      } catch {}
+    }
+
+    if (isPlaying) {
+      if (el.paused) {
+        if (Math.abs(el.currentTime - expectedOffset) > 0.03) {
+          try {
+            el.currentTime = expectedOffset;
+          } catch {}
+        }
+        el.play().catch(e => console.log('Video play prevented', e));
+      } else {
+        // While actively playing, resync on discontinuous jump
+        const drift = Math.abs(el.currentTime - expectedOffset);
+        if (drift > 0.45) {
+          try {
+            el.currentTime = expectedOffset;
+          } catch {}
+        }
+      }
+    } else {
+      if (!el.paused) {
+        el.pause();
+      }
+      // Strict sample-accurate seek when paused or scrubbing
+      const drift = Math.abs(el.currentTime - expectedOffset);
+      if (drift > 0.02) {
+        try {
+          el.currentTime = expectedOffset;
+        } catch {}
+      }
+    }
+  }, [expectedOffset, expectedVol, effectiveMuted, isPlaying, isMuted]);
 
   const visualEffectFilter: Record<string, string> = {
     mono: 'grayscale(1)',
@@ -66,12 +154,19 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
          opacity: activeVideo.opacity ?? 1,
          filter: visualEffectFilter[activeVideo.visualEffect || ''] || undefined,
       }}
-      muted={isMuted}
+      muted={effectiveMuted}
       playsInline
       preload="auto"
-      onLoadedMetadata={reportDuration}
+      onLoadedMetadata={syncPositionOnReady}
       onDurationChange={reportDuration}
-      onCanPlay={reportDuration}
+      onCanPlay={syncPositionOnReady}
+      onError={handleVideoError}
+      onSeeked={() => {
+        const el = localRef.current;
+        if (el && isPlaying && el.paused) {
+          el.play().catch(() => {});
+        }
+      }}
     />
   );
 }));
@@ -80,33 +175,239 @@ TrackVideo.displayName = 'TrackVideo';
 
 interface TrackAudioProps {
   audioSeg: TrackSegment;
-  onRef: (el: HTMLAudioElement | null) => void;
+  currentTime: number;
+  isPlaying: boolean;
+  isMuted: boolean;
+  onRef?: (el: HTMLAudioElement | null) => void;
 }
 
-export const TrackAudio: React.FC<TrackAudioProps> = React.memo(({ audioSeg, onRef }) => {
+export const TrackAudio: React.FC<TrackAudioProps> = React.memo(({ audioSeg, currentTime, isPlaying, isMuted, onRef }) => {
   const localRef = useRef<HTMLAudioElement>(null);
-  
+  const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const startedCtxTimeRef = useRef(0);
+  const startedOffsetRef = useRef(0);
+
+  const [decodedBuffer, setDecodedBuffer] = useState<AudioBuffer | null>(null);
+  const [webAudioFailed, setWebAudioFailed] = useState(false);
+
+  const stopWebAudio = React.useCallback(() => {
+    const srcNode = sourceNodeRef.current;
+    sourceNodeRef.current = null;
+    if (srcNode) {
+      srcNode.onended = null;
+      try { srcNode.stop(); } catch {}
+      try { srcNode.disconnect(); } catch {}
+    }
+    const gainNode = gainNodeRef.current;
+    gainNodeRef.current = null;
+    if (gainNode) {
+      try { gainNode.disconnect(); } catch {}
+    }
+  }, []);
+
+  // Pre-decode audio into Web Audio API so iOS Safari can play audio tracks
+  // concurrently with an unmuted <video> without pausing either element.
+  useEffect(() => {
+    let cancelled = false;
+    stopWebAudio();
+    if (!audioSeg.src) return;
+
+    loadDecodedAudioBuffer(audioSeg.src).then((buf) => {
+      if (cancelled) return;
+      if (buf) {
+        setDecodedBuffer(buf);
+        setWebAudioFailed(false);
+      } else {
+        setDecodedBuffer(null);
+        setWebAudioFailed(true);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      stopWebAudio();
+    };
+  }, [audioSeg.src, stopWebAudio]);
+
   useEffect(() => {
     return () => {
+      stopWebAudio();
       if (localRef.current) {
         localRef.current.pause();
         localRef.current.removeAttribute('src');
         localRef.current.load();
       }
     };
-  }, []);
+  }, [stopWebAudio]);
 
   const handleRef = React.useCallback((el: HTMLAudioElement | null) => {
     localRef.current = el;
-    onRef(el);
+    onRef?.(el);
   }, [onRef]);
+
+  const isActive = currentTime >= audioSeg.start && currentTime < audioSeg.end;
+  const expectedTime = Math.max(0, currentTime - audioSeg.start + (audioSeg.sourceStart || 0));
+  const rawVol = isMuted ? 0 : Math.min(2, Math.max(0, audioSeg.volume ?? 1));
+  const expectedVol = Math.min(1, rawVol);
+  const effectiveMuted = isMuted || rawVol === 0;
+
+  // Web Audio playback synchronizer (primary path — iOS Safari & Android safe)
+  useEffect(() => {
+    if (!decodedBuffer) {
+      stopWebAudio();
+      return;
+    }
+
+    if (gainNodeRef.current) {
+      gainNodeRef.current.gain.value = effectiveMuted ? 0 : rawVol;
+    }
+
+    if (isActive && isPlaying && !effectiveMuted) {
+      const ctx = getPlaybackAudioContext();
+      if (!ctx) return;
+      if (ctx.state !== 'running') {
+        ctx.resume().catch(() => {});
+      }
+
+      if (sourceNodeRef.current) {
+        const estimatedPos = startedOffsetRef.current + Math.max(0, ctx.currentTime - startedCtxTimeRef.current);
+        if (Math.abs(estimatedPos - expectedTime) <= 0.45) {
+          return;
+        }
+        stopWebAudio();
+      }
+
+      const remainingInBuffer = decodedBuffer.duration - expectedTime;
+      const remainingInSegment = audioSeg.end - currentTime;
+      const playDuration = Math.min(remainingInBuffer, remainingInSegment);
+      if (playDuration <= 0.01) return;
+
+      try {
+        const source = ctx.createBufferSource();
+        source.buffer = decodedBuffer;
+        const gain = ctx.createGain();
+        gain.gain.value = rawVol;
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        source.onended = () => {
+          if (sourceNodeRef.current === source) {
+            sourceNodeRef.current = null;
+            gainNodeRef.current = null;
+          }
+        };
+        startedCtxTimeRef.current = ctx.currentTime;
+        startedOffsetRef.current = expectedTime;
+        sourceNodeRef.current = source;
+        gainNodeRef.current = gain;
+        source.start(0, expectedTime, playDuration);
+      } catch (err) {
+        console.warn('Web Audio start failed, falling back to <audio>:', err);
+        stopWebAudio();
+        setWebAudioFailed(true);
+      }
+    } else {
+      stopWebAudio();
+    }
+  }, [decodedBuffer, isActive, isPlaying, effectiveMuted, rawVol, expectedTime, audioSeg.end, currentTime, stopWebAudio]);
+
+  // Fallback <audio> sync (only used if Web Audio decoding failed, e.g. cross-origin URL)
+  const syncPositionOnReady = React.useCallback(() => {
+    const el = localRef.current;
+    if (!el || !webAudioFailed) return;
+    if (el.paused) {
+      const target = isActive ? expectedTime : (audioSeg.sourceStart || 0);
+      if (Math.abs(el.currentTime - target) > 0.04) {
+        try {
+          el.currentTime = target;
+        } catch {}
+      }
+      if (isActive && isPlaying) {
+        el.play().catch(e => console.warn('Audio play after metadata failed:', e));
+      }
+    }
+  }, [isActive, expectedTime, isPlaying, audioSeg.sourceStart, webAudioFailed]);
+
+  useEffect(() => {
+    if (!webAudioFailed) return;
+    const el = localRef.current;
+    if (!el) return;
+
+    el.muted = effectiveMuted;
+    if (el.volume !== expectedVol) {
+      try {
+        el.volume = expectedVol;
+      } catch {}
+    }
+
+    if (isActive) {
+      if (isPlaying) {
+        if (el.paused) {
+          if (Math.abs(el.currentTime - expectedTime) > 0.02) {
+            try {
+              el.currentTime = expectedTime;
+            } catch {}
+          }
+          el.play().catch(e => console.warn('Audio play failed:', e));
+        } else {
+          const drift = Math.abs(el.currentTime - expectedTime);
+          if (drift > 0.45) {
+            try {
+              el.currentTime = expectedTime;
+            } catch {}
+          }
+        }
+      } else {
+        if (!el.paused) {
+          el.pause();
+        }
+        const drift = Math.abs(el.currentTime - expectedTime);
+        if (drift > 0.02) {
+          try {
+            el.currentTime = expectedTime;
+          } catch {}
+        }
+      }
+    } else {
+      if (!el.paused) {
+        el.pause();
+      }
+      if (currentTime <= audioSeg.start) {
+        const primeTime = audioSeg.sourceStart || 0;
+        if (Math.abs(el.currentTime - primeTime) > 0.02) {
+          try {
+            el.currentTime = primeTime;
+          } catch {}
+        }
+      }
+    }
+  }, [webAudioFailed, isActive, expectedTime, expectedVol, effectiveMuted, isPlaying, currentTime, audioSeg.start, audioSeg.sourceStart]);
+
+  if (!webAudioFailed) {
+    return null;
+  }
 
   return (
     <audio 
       ref={handleRef}
       src={audioSeg.src} 
+      muted={effectiveMuted}
       preload="auto"
       className="hidden"
+      onLoadedMetadata={syncPositionOnReady}
+      onCanPlay={syncPositionOnReady}
+      onSeeked={() => {
+        const el = localRef.current;
+        if (el && isActive && isPlaying && el.paused) {
+          el.play().catch(() => {});
+        }
+      }}
+      onEnded={() => {
+        const el = localRef.current;
+        if (el) {
+          el.currentTime = expectedTime;
+        }
+      }}
     />
   );
 });

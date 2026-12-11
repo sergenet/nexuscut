@@ -33,10 +33,7 @@ export default function CameraRecorderModal({ isOpen, onClose, onRecordFinish }:
   /* Camera acquisition and cleanup intentionally follow modal visibility. */
   useEffect(() => {
     if (isOpen) {
-      // Opening the recorder begins in camera mode. Screen capture itself must
-      // be started from the Screen button's user click (Chrome requirement).
-      setCaptureMode('camera');
-      startCapture(selectedAudioDevice, 'camera');
+      startCapture(selectedAudioDevice, captureMode);
     } else {
       stopCamera();
     }
@@ -108,9 +105,9 @@ export default function CameraRecorderModal({ isOpen, onClose, onRecordFinish }:
               audio: audioDeviceId ? { deviceId: { exact: audioDeviceId } } : true,
             });
             audioTracks = microphoneStream.getAudioTracks();
-          } catch {
-            displayStream.getTracks().forEach(track => track.stop());
-            throw new Error('Your screen was selected, but the microphone was blocked. Allow Microphone for nexuscut.io in Chrome, then try Screen again.');
+          } catch (micErr) {
+            console.warn('Microphone not available for screen recording, proceeding video-only:', micErr);
+            audioTracks = [];
           }
         }
         stream = new MediaStream([...displayStream.getVideoTracks(), ...audioTracks]);
@@ -118,12 +115,25 @@ export default function CameraRecorderModal({ isOpen, onClose, onRecordFinish }:
           if (mediaRecorderRef.current?.state === 'recording') stopRecording();
         }, { once: true });
       } else {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: selectedVideoDevice
-            ? { deviceId: { exact: selectedVideoDevice }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-            : { width: { ideal: 1920 }, height: { ideal: 1080 } },
-          audio: audioDeviceId ? { deviceId: { exact: audioDeviceId } } : true,
-        });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: selectedVideoDevice
+              ? { deviceId: { exact: selectedVideoDevice }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+              : { width: { ideal: 1920 }, height: { ideal: 1080 } },
+            audio: audioDeviceId ? { deviceId: { exact: audioDeviceId } } : true,
+          });
+        } catch (mediaErr) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: selectedVideoDevice
+                ? { deviceId: { exact: selectedVideoDevice }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+                : { width: { ideal: 1920 }, height: { ideal: 1080 } },
+              audio: false,
+            });
+          } catch {
+            throw mediaErr;
+          }
+        }
       }
       streamRef.current = stream;
       if (videoRef.current) {
@@ -226,7 +236,8 @@ export default function CameraRecorderModal({ isOpen, onClose, onRecordFinish }:
         const blob = new Blob(chunksRef.current, { type: actualMimeType });
         const file = new File([blob], `recording_${Date.now()}.${ext}`, { type: actualMimeType });
         
-        const durationSecs = (Date.now() - startTimeRef.current) / 1000;
+        const rawDuration = (Date.now() - startTimeRef.current) / 1000;
+        const durationSecs = Number.isFinite(rawDuration) && rawDuration > 0.1 ? rawDuration : 1.0;
         onRecordFinish(file, durationSecs);
         onClose(); // Automatically close on finish
       };

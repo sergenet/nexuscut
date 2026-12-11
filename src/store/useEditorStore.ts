@@ -89,6 +89,7 @@ interface EditorState {
   // Playback state
   currentTime: number;
   isPlaying: boolean;
+  isRecordingVoiceover: boolean;
   videoDuration: number;
   
   // Timeline zoom
@@ -146,6 +147,7 @@ interface EditorState {
   // Actions
   setCurrentTime: (time: number) => void;
   setIsPlaying: (isPlaying: boolean) => void;
+  setIsRecordingVoiceover: (isRecording: boolean) => void;
   setVideoDuration: (duration: number) => void;
   setZoomLevel: (zoom: number) => void;
   addMediaItem: (item: MediaItem) => void;
@@ -154,6 +156,7 @@ interface EditorState {
   addTrack: (track: Track) => void;
   addSegment: (trackId: string, segment: TrackSegment) => void;
   splitSegment: (trackId: string, segmentId: string, splitTime: number) => string | null;
+  trimSegmentAtPlayhead: (trackId: string, segmentId: string, playheadTime: number, side: 'start' | 'end') => boolean;
   updateSegment: (trackId: string, segmentId: string, updates: Partial<TrackSegment>) => void;
   updateSegmentRealtime: (trackId: string, segmentId: string, updates: Partial<TrackSegment>) => void;
   updateAllSegments: (trackId: string, updates: Partial<TrackSegment>, condition?: (s: TrackSegment) => boolean) => void;
@@ -166,9 +169,20 @@ interface EditorState {
   toggleTrackLock: (trackId: string) => void;
 }
 
+function computeVideoDuration(tracks: Track[]): number {
+  let max = 0;
+  for (const t of tracks) {
+    for (const s of t.segments) {
+      if (s.end > max) max = s.end;
+    }
+  }
+  return Math.max(max, 5);
+}
+
 export const useEditorStore = create<EditorState>((set, get) => ({
   currentTime: 0,
   isPlaying: false,
+  isRecordingVoiceover: false,
   videoDuration: 0,
   zoomLevel: 100, // 100px per second by default
   projectName: "Untitled project",
@@ -213,10 +227,16 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setCurrentTime: (time) => set({ currentTime: time }),
   // Starting playback exits edit mode so a selected clip, its delete button, and
   // its properties panel do not remain over the playing timeline.
-  setIsPlaying: (isPlaying) => set({
-    isPlaying,
-    ...(isPlaying ? { selectedSegmentId: null } : {}),
+  // If starting playback at or near the end, wrap to start so playback proceeds smoothly.
+  setIsPlaying: (isPlaying) => set((state) => {
+    const shouldRewind = isPlaying && state.videoDuration > 0 && state.currentTime >= state.videoDuration - 0.05;
+    return {
+      isPlaying,
+      ...(isPlaying ? { selectedSegmentId: null } : {}),
+      ...(shouldRewind ? { currentTime: 0 } : {}),
+    };
   }),
+  setIsRecordingVoiceover: (isRecordingVoiceover) => set({ isRecordingVoiceover }),
   setVideoDuration: (duration) => set({ videoDuration: duration }),
   setZoomLevel: (zoom) => set({ zoomLevel: zoom }),
   
@@ -390,11 +410,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (track?.isLocked) return;
     
     get().saveHistory();
-    set((state) => ({
-      tracks: state.tracks.map(t => 
+    set((state) => {
+      const newTracks = state.tracks.map(t => 
         t.id === trackId ? { ...t, segments: [...t.segments, segment] } : t
-      )
-    }));
+      );
+      return {
+        tracks: newTracks,
+        videoDuration: computeVideoDuration(newTracks)
+      };
+    });
   },
 
   splitSegment: (trackId, segmentId, splitTime) => {
@@ -434,15 +458,72 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     };
 
     get().saveHistory();
-    set((state) => ({
-      tracks: state.tracks.map((item) => item.id === trackId ? {
+    set((state) => {
+      const newTracks = state.tracks.map((item) => item.id === trackId ? {
         ...item,
         segments: item.segments.flatMap((existing) => existing.id === segmentId ? [leftSegment, rightSegment] : [existing]),
-      } : item),
-      selectedSegmentId: leftId,
-    }));
+      } : item);
+      return {
+        tracks: newTracks,
+        videoDuration: computeVideoDuration(newTracks),
+        selectedSegmentId: rightId,
+      };
+    });
 
-    return leftId;
+    return rightId;
+  },
+
+  trimSegmentAtPlayhead: (trackId, segmentId, playheadTime, side) => {
+    const track = get().tracks.find((item) => item.id === trackId);
+    const segment = track?.segments.find((item) => item.id === segmentId);
+    if (!track || track.isLocked || !segment) return false;
+
+    const minDuration = 0.05;
+    const sourceStart = segment.sourceStart ?? 0;
+    const sourceDuration = segment.sourceDuration ?? (sourceStart + segment.duration);
+
+    let updated: TrackSegment;
+    if (side === 'end') {
+      if (playheadTime <= segment.start + minDuration || playheadTime >= segment.end) {
+        return false;
+      }
+      const newDuration = playheadTime - segment.start;
+      updated = {
+        ...segment,
+        end: playheadTime,
+        duration: newDuration,
+        sourceStart,
+        sourceDuration,
+      };
+    } else {
+      if (playheadTime <= segment.start || playheadTime >= segment.end - minDuration) {
+        return false;
+      }
+      const delta = playheadTime - segment.start;
+      const newDuration = segment.end - playheadTime;
+      updated = {
+        ...segment,
+        start: playheadTime,
+        duration: newDuration,
+        sourceStart: sourceStart + delta,
+        sourceDuration,
+      };
+    }
+
+    get().saveHistory();
+    set((state) => {
+      const newTracks = state.tracks.map((item) =>
+        item.id === trackId
+          ? { ...item, segments: item.segments.map((s) => (s.id === segmentId ? updated : s)) }
+          : item
+      );
+      return {
+        tracks: newTracks,
+        videoDuration: computeVideoDuration(newTracks),
+        selectedSegmentId: segmentId,
+      };
+    });
+    return true;
   },
 
   updateSegment: (trackId, segmentId, updates) => {
@@ -450,14 +531,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (track?.isLocked) return;
 
     get().saveHistory();
-    set((state) => ({
-      tracks: state.tracks.map(t => 
+    set((state) => {
+      const newTracks = state.tracks.map(t => 
         t.id === trackId ? {
           ...t,
           segments: t.segments.map(s => s.id === segmentId ? { ...s, ...updates } : s)
         } : t
-      )
-    }));
+      );
+      return {
+        tracks: newTracks,
+        videoDuration: computeVideoDuration(newTracks)
+      };
+    });
   },
 
   updateSegmentRealtime: (trackId, segmentId, updates) => {
@@ -501,13 +586,16 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   removeSegment: (trackId, segmentId) => {
-    const track = get().tracks.find(t => t.id === trackId);
-    if (track?.isLocked) return;
-    const segmentToRemove = track?.segments.find(s => s.id === segmentId);
-    const removeLinkedCaptions = track?.type === 'video' && !!segmentToRemove?.src;
+    let track = get().tracks.find(t => t.id === trackId);
+    if (!track) {
+      track = get().tracks.find(t => t.segments.some(s => s.id === segmentId));
+    }
+    if (!track || track.isLocked) return;
+    const segmentToRemove = track.segments.find(s => s.id === segmentId);
+    const removeLinkedCaptions = track.type === 'video' && !!segmentToRemove?.src;
     // Video edits use ripple delete: removing a piece of the main timeline
     // closes its gap and keeps captions, audio, and later clips in sync.
-    const rippleDuration = track?.type === 'video' ? (segmentToRemove?.duration || 0) : 0;
+    const rippleDuration = track.type === 'video' ? (segmentToRemove?.duration || 0) : 0;
     const rippleFrom = segmentToRemove?.end || 0;
 
     get().saveHistory();
@@ -522,18 +610,21 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           : []
       );
 
+      const updatedTracks = state.tracks.map(t => {
+        const remainingSegments = t.segments.filter(s => s.id !== segmentId && !linkedCaptionIds.has(s.id));
+        if (!rippleDuration) return { ...t, segments: remainingSegments };
+        return {
+          ...t,
+          segments: remainingSegments.map(s => s.start >= rippleFrom
+            ? { ...s, start: s.start - rippleDuration, end: s.end - rippleDuration }
+            : s
+          )
+        };
+      });
+
       return {
-        tracks: state.tracks.map(t => {
-          const remainingSegments = t.segments.filter(s => s.id !== segmentId && !linkedCaptionIds.has(s.id));
-          if (!rippleDuration) return { ...t, segments: remainingSegments };
-          return {
-            ...t,
-            segments: remainingSegments.map(s => s.start >= rippleFrom
-              ? { ...s, start: s.start - rippleDuration, end: s.end - rippleDuration }
-              : s
-            )
-          };
-        }),
+        tracks: updatedTracks,
+        videoDuration: computeVideoDuration(updatedTracks),
         selectedSegmentId: state.selectedSegmentId === segmentId || linkedCaptionIds.has(state.selectedSegmentId || '')
           ? null
           : state.selectedSegmentId,
@@ -644,7 +735,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         };
       });
 
-      return { tracks: newTracks };
+      return {
+        tracks: newTracks,
+        videoDuration: computeVideoDuration(newTracks)
+      };
     });
   },
 

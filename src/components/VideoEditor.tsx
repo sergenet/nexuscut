@@ -15,6 +15,7 @@ import { Undo, Redo, UploadCloud, User, Sparkles, Save, Upload, Trash2, BookOpen
 import GrowthModeWizard from './Editor/GrowthModeWizard';
 import FeedbackModal from './Editor/FeedbackModal';
 import { trackEvent } from '@/lib/analytics';
+import { del as idbDel } from 'idb-keyval';
 import { useRouter } from 'next/navigation';
 
 type ExportSubmission = { jobId?: string; queuePosition?: number; error?: string; code?: string };
@@ -25,8 +26,62 @@ type SavedProject = { version?: number; tracks?: Track[]; growthOptions?: SavedG
 type AccountSummary = { authenticated: boolean; email: string | null; planTier: string };
 const getErrorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+/**
+ * iOS WebKit (Safari & Chrome on iOS) can silently truncate multipart FormData
+ * bodies ("Unexpected end of form") when XMLHttpRequest streams a lazy photo-
+ * library or IndexedDB File handle. Reading reasonable-sized files (<= 250 MB)
+ * into an in-memory ArrayBuffer-backed File first eliminates the truncation and
+ * detects evicted temp files before upload begins.
+ */
+async function prepareUploadFile(
+  file: File | undefined,
+  fallbackUrl: string | undefined,
+  label: string,
+  fallbackMime: string,
+): Promise<File> {
+  const MAX_IN_MEMORY_BYTES = 250 * 1024 * 1024;
+  if (file && file.size > MAX_IN_MEMORY_BYTES) {
+    return file;
+  }
+
+  let bytes: ArrayBuffer | null = null;
+  if (file) {
+    try {
+      bytes = await file.arrayBuffer();
+    } catch {
+      bytes = null;
+    }
+  }
+
+  if ((!bytes || bytes.byteLength === 0) && fallbackUrl && fallbackUrl.startsWith('blob:')) {
+    try {
+      const resp = await fetch(fallbackUrl);
+      if (resp.ok) {
+        bytes = await resp.arrayBuffer();
+      }
+    } catch {
+      bytes = null;
+    }
+  }
+
+  if (!bytes || bytes.byteLength === 0) {
+    throw new Error(
+      `Your browser cleared the temporary file for “${label}”. Re-import it in Media (your timeline and voiceover will stay intact), then export again.`
+    );
+  }
+
+  const safeName = (file?.name || label || 'media').replace(/[^\w.\- ]+/g, '_');
+  const mime = file?.type || fallbackMime;
+  return new File([bytes], safeName, { type: mime });
+}
+
 function ResponsiveCanvas({ mobile }: { mobile: boolean }) {
-  const [isMobile, setIsMobile] = useState<boolean | null>(null);
+  const [isMobile, setIsMobile] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return window.innerWidth < 1280;
+    }
+    return false;
+  });
   useEffect(() => {
     // Keep the full desktop workspace for proper desktop widths. iPads in
     // landscape are otherwise just wide enough to trigger the desktop shell,
@@ -70,7 +125,28 @@ export default function VideoEditor() {
   const notify = toast;
   const activeUploadRef = useRef<XMLHttpRequest | null>(null);
   const uploadCancelledRef = useRef(false);
+  const exportRunIdRef = useRef(0);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusAbortRef = useRef<AbortController | null>(null);
   const editorOpenTrackedRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      exportRunIdRef.current += 1;
+      if (activeUploadRef.current) {
+        activeUploadRef.current.abort();
+        activeUploadRef.current = null;
+      }
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      if (statusAbortRef.current) {
+        statusAbortRef.current.abort();
+        statusAbortRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (editorOpenTrackedRef.current) return;
@@ -95,13 +171,31 @@ export default function VideoEditor() {
       .catch(() => setAccount({ authenticated: false, email: null, planTier: 'free' }));
   }, [setBrandKit]);
 
-  const cancelUpload = () => {
-    if (!activeUploadRef.current) return;
+  const cancelExport = () => {
+    const stage = activeUploadRef.current
+      ? 'upload'
+      : exportStatus?.startsWith('Preparing')
+        ? 'prepare'
+        : 'queue_or_render';
+    exportRunIdRef.current += 1;
     uploadCancelledRef.current = true;
-    activeUploadRef.current.abort();
-    activeUploadRef.current = null;
+    if (activeUploadRef.current) {
+      const req = activeUploadRef.current;
+      activeUploadRef.current = null;
+      req.abort();
+    }
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (statusAbortRef.current) {
+      statusAbortRef.current.abort();
+      statusAbortRef.current = null;
+    }
     setExportStatus(null);
     setIsExporting(false);
+    trackEvent('export_cancelled', { stage });
+    notify('Export cancelled.', 'info');
   };
 
   const openGrowthMode = () => {
@@ -157,9 +251,15 @@ export default function VideoEditor() {
   }, [setAspectRatio]);
 
   useEffect(() => {
-    const handleSegmentTap = () => {
-      setIsPropertiesSheetOpen(true);
+    const handleSegmentTap = (event: Event) => {
+      const detail = (event as CustomEvent<{ id?: string; type?: string } | string>).detail;
+      const segType = typeof detail === 'object' && detail ? detail.type : undefined;
       setIsSidebarSheetOpen(false);
+      // Keep the timeline and MobileActionBar (Split / Adjust / Delete) visible
+      // when tapping video or audio clips on mobile; only auto-open Properties for text.
+      if (segType === 'text') {
+        setIsPropertiesSheetOpen(true);
+      }
     };
     window.addEventListener('segment_tapped', handleSegmentTap);
     return () => window.removeEventListener('segment_tapped', handleSegmentTap);
@@ -172,6 +272,128 @@ export default function VideoEditor() {
       setIsSidebarSheetOpen(false);
       setIsPropertiesSheetOpen(true);
     }
+  };
+
+  const handleLoadProjectFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = async (ev) => {
+      try {
+        const projectData = JSON.parse(ev.target?.result as string) as SavedProject | Track[];
+        const loadedTracks = Array.isArray(projectData) ? projectData : projectData.tracks;
+        if (!Array.isArray(loadedTracks)) throw new Error('Invalid project tracks');
+        const state = useEditorStore.getState();
+        const embeddedItems = !Array.isArray(projectData) && Array.isArray(projectData.embeddedMedia)
+          ? projectData.embeddedMedia.map((saved) => {
+              const separator = saved.dataUrl.indexOf(',');
+              if (!saved.dataUrl.startsWith('data:') || separator < 0) throw new Error(`Invalid embedded media: ${saved.name}`);
+              const binary = atob(saved.dataUrl.slice(separator + 1));
+              const bytes = new Uint8Array(binary.length);
+              for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+              const restoredFile = new File([bytes], saved.name, { type: saved.mimeType || 'audio/wav' });
+              return {
+                id: saved.id,
+                name: saved.name,
+                type: 'audio' as const,
+                duration: saved.duration,
+                file: restoredFile,
+                url: URL.createObjectURL(restoredFile),
+              };
+            })
+          : [];
+        const mediaLibrary = [
+          ...state.mediaLibrary.filter(item => !embeddedItems.some(embedded => embedded.name === item.name)),
+          ...embeddedItems,
+        ];
+        if (embeddedItems.length) {
+          state.setMediaLibrary(mediaLibrary);
+          await import('idb-keyval').then(({ set }) => set('nexuscut-media', mediaLibrary));
+        }
+
+        const remappedTracks = loadedTracks.map((t: Track) => ({
+          ...t,
+          segments: t.segments.map((s: TrackSegment) => {
+            if (s.src && s.src.startsWith('blob:')) {
+              const videoMedia = mediaLibrary.filter(m => m.type === 'video');
+              const media = mediaLibrary.find(m => m.name === s.name)
+                || (s.type === 'video' && s.name === 'Growth Mode hook' && videoMedia.length === 1 ? videoMedia[0] : undefined);
+              if (media) {
+                return { ...s, src: media.url };
+              }
+            }
+            return s;
+          })
+        }));
+
+        const missingMedia = new Set<string>();
+        remappedTracks.forEach((t: Track) => t.segments.forEach((s: TrackSegment) => {
+          if (s.type === 'text' || s.type === 'effect' || s.type === 'transition') return;
+          if (s.src && s.src.startsWith('blob:') && !mediaLibrary.some(m => m.url === s.src)) {
+            missingMedia.add(s.name || 'Unknown Media');
+          }
+        }));
+
+        state.setTracks(remappedTracks);
+        if (!Array.isArray(projectData)) {
+          if (typeof projectData.transcriptionText === 'string') state.setTranscriptionText(projectData.transcriptionText);
+          if (Array.isArray(projectData.transcriptionWords)) state.setTranscriptionWords(projectData.transcriptionWords);
+          if (Array.isArray(projectData.growthOptions)) {
+            projectData.growthOptions.forEach((savedOption) => {
+              const matchingSegment = remappedTracks
+                .flatMap((track: Track) => track.type === 'video' ? track.segments : [])
+                .find((segment: TrackSegment) => segment.name === savedOption.sourceName && segment.src);
+              if (matchingSegment?.src) {
+                sessionStorage.setItem(
+                  `nexuscut-growth-options:${matchingSegment.src}`,
+                  JSON.stringify({ ...savedOption, source: matchingSegment.src })
+                );
+              }
+            });
+          }
+        }
+
+        if (missingMedia.size > 0) {
+          notify(`Project loaded! Re-import ${Array.from(missingMedia).join(', ')} via Add Media to reconnect the video file.`, 'info');
+        } else {
+          notify('Project loaded and ready to edit or export.', 'success');
+        }
+      } catch {
+        notify('Invalid project file.', 'error');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleStartOver = () => {
+    if (!window.confirm('Start over? This clears the timeline and imported media for a fresh project.')) {
+      return;
+    }
+    const state = useEditorStore.getState();
+    state.setIsPlaying(false);
+    state.selectSegment(null);
+    state.setMediaLibrary([]);
+    state.setTracks([
+      { id: 'video-1', type: 'video', name: 'Main Video', segments: [] },
+      { id: 'audio-1', type: 'audio', name: 'Audio Track', segments: [] },
+      { id: 'audio-2', type: 'audio', name: 'Audio FX', segments: [] },
+      { id: 'text-1', type: 'text', name: 'Captions', segments: [] },
+      { id: 'effect-1', type: 'effect', name: 'Transitions & Effects', segments: [] },
+    ]);
+    state.setTranscriptionText('');
+    state.setTranscriptionWords([]);
+    state.setCurrentTime(0);
+    state.setZoomLevel(100);
+    state.setProjectName('Untitled project');
+    setIsSidebarSheetOpen(false);
+    setIsPropertiesSheetOpen(false);
+    try {
+      localStorage.removeItem('nexuscut-project-autosave-v1');
+    } catch {}
+    idbDel('nexuscut-media').catch(() => {});
+    notify('Timeline and media cleared. Ready for a fresh project.', 'success');
   };
 
   const handleCloudSync = async () => {
@@ -236,12 +458,12 @@ export default function VideoEditor() {
   };
 
   const handleExport = async () => {
+    const runId = ++exportRunIdRef.current;
+    uploadCancelledRef.current = false;
     setIsExporting(true);
-    // The original video must travel from the creator's device before an
-    // export can enter the VPS queue. Calling this "in queue" here was
-    // misleading, especially for large phone videos that can take minutes to
-    // upload over Wi-Fi.
-    setExportStatus('Uploading your original video…');
+    // Start in a clear "Preparing" phase so the creator can cancel immediately
+    // even while large clips are being read into FormData before upload opens.
+    setExportStatus('Preparing your video for upload…');
     try {
       const state = useEditorStore.getState();
       const videoTrack = state.tracks.find(t => t.id === 'video-1' && !t.isHidden);
@@ -252,7 +474,8 @@ export default function VideoEditor() {
       const uniqueVideoUrls = Array.from(new Set(videoTrack.segments.map(s => s.src).filter((src): src is string => src !== undefined)));
       const videoFilesMap = new Map<string, number>();
 
-      uniqueVideoUrls.forEach((url, index) => {
+      for (let index = 0; index < uniqueVideoUrls.length; index++) {
+        const url = uniqueVideoUrls[index];
         const sourceSegment = videoTrack.segments.find(segment => segment.src === url);
         // Blob URLs are renewed after an iPad/iPhone restores the media
         // library. The segment keeps the old URL, so fall back to its stable
@@ -262,9 +485,19 @@ export default function VideoEditor() {
         if (!mediaItem || !mediaItem.file) {
           throw new Error(`The original file for “${sourceSegment?.name || 'this video'}” is not available on this device. Please import it again, then export.`);
         }
-        formData.append(`videoFile_${index}`, mediaItem.file);
+        let uploadVideo: File;
+        try {
+          uploadVideo = await prepareUploadFile(mediaItem.file, mediaItem.url || url, sourceSegment?.name || mediaItem.name || 'video.mp4', 'video/mp4');
+          if (exportRunIdRef.current !== runId) return;
+        } catch (prepErr) {
+          // Drop the dead File reference so re-picking the video in Add Media
+          // immediately relinks this timeline segment in place without duplicating it.
+          state.setMediaLibrary(state.mediaLibrary.map((m) => (m.id === mediaItem.id ? { ...m, file: undefined } : m)));
+          throw prepErr;
+        }
+        formData.append(`videoFile_${index}`, uploadVideo, uploadVideo.name);
         videoFilesMap.set(url, index);
-      });
+      }
       
       const activeSegments = videoTrack.segments.map(s => ({
         start: s.start,
@@ -320,26 +553,41 @@ export default function VideoEditor() {
       }
 
       const audioFilesMap = new Map<string, number>();
-      const audioFx = state.tracks
+      const rawAudioSegments = state.tracks
         .filter(track => track.type === 'audio' && !track.isHidden)
-        .flatMap(track => track.segments)
-        .map(s => {
-          const mediaItem = state.mediaLibrary.find(m => m.url === s.src)
-            || (s.name ? state.mediaLibrary.find(m => m.name === s.name && m.file) : undefined);
-          if (mediaItem?.file && s.src) {
-            let fileIndex = audioFilesMap.get(s.src);
-            if (fileIndex === undefined) {
-              fileIndex = audioFilesMap.size;
-              formData.append(`audioFile_${fileIndex}`, mediaItem.file);
-              audioFilesMap.set(s.src, fileIndex);
-            }
-            return { fileIndex, start: s.start, duration: s.duration, volume: s.volume !== undefined ? s.volume : 1.0 };
+        .flatMap(track => track.segments);
+      const audioFx: Array<{ fileIndex?: number; url?: string; start: number; duration: number; sourceStart: number; volume: number }> = [];
+      for (const s of rawAudioSegments) {
+        const mediaItem = state.mediaLibrary.find(m => m.url === s.src)
+          || (s.name ? state.mediaLibrary.find(m => m.name === s.name && m.file) : undefined);
+        if (mediaItem?.file && s.src) {
+          let fileIndex = audioFilesMap.get(s.src);
+          if (fileIndex === undefined) {
+            fileIndex = audioFilesMap.size;
+            const uploadAudio = await prepareUploadFile(mediaItem.file, mediaItem.url || s.src, s.name || mediaItem.name || 'voiceover.wav', 'audio/wav');
+            if (exportRunIdRef.current !== runId) return;
+            formData.append(`audioFile_${fileIndex}`, uploadAudio, uploadAudio.name);
+            audioFilesMap.set(s.src, fileIndex);
           }
-          if (s.src?.startsWith('blob:')) {
-            throw new Error(`The original audio for “${s.name || 'this narration'}” is not available on this device. Please import it again, then export.`);
-          }
-          return { url: s.src, start: s.start, duration: s.duration, volume: s.volume !== undefined ? s.volume : 1.0 };
-        });
+          audioFx.push({
+            fileIndex,
+            start: s.start,
+            duration: s.duration,
+            sourceStart: s.sourceStart || 0,
+            volume: s.volume !== undefined ? s.volume : 1.0,
+          });
+        } else if (s.src?.startsWith('blob:')) {
+          throw new Error(`The original audio for “${s.name || 'this narration'}” is not available on this device. Please import it again, then export.`);
+        } else {
+          audioFx.push({
+            url: s.src,
+            start: s.start,
+            duration: s.duration,
+            sourceStart: s.sourceStart || 0,
+            volume: s.volume !== undefined ? s.volume : 1.0,
+          });
+        }
+      }
       formData.append('audioFx', JSON.stringify(audioFx));
 
       // Fast exports use about one quarter as many pixels as 1080p, making
@@ -360,15 +608,22 @@ export default function VideoEditor() {
         has_audio_track: audioFx.length > 0
       });
 
+      if (exportRunIdRef.current !== runId) return;
+      setExportStatus('Uploading your original video…');
+
       // Fetch does not expose upload progress. Use XMLHttpRequest only for
       // this submission so creators can see a large phone original moving to
       // the server before it enters the render queue.
       const submission = await new Promise<{ ok: boolean; status: number; data: ExportSubmission }>((resolve, reject) => {
+        if (exportRunIdRef.current !== runId) {
+          reject(new Error('Export cancelled.'));
+          return;
+        }
         const request = new XMLHttpRequest();
         request.open('POST', '/api/export');
         activeUploadRef.current = request;
         request.upload.onprogress = (event) => {
-          if (!event.lengthComputable) return;
+          if (exportRunIdRef.current !== runId || !event.lengthComputable) return;
           const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
           const uploadedMb = (event.loaded / (1024 * 1024)).toFixed(1);
           const totalMb = (event.total / (1024 * 1024)).toFixed(1);
@@ -390,6 +645,8 @@ export default function VideoEditor() {
         };
         request.send(formData);
       });
+
+      if (exportRunIdRef.current !== runId) return;
 
       if (!submission.ok) {
         let errMsg = "Export failed";
@@ -419,13 +676,19 @@ export default function VideoEditor() {
       
       // Poll for status
       const pollStatus = async () => {
+        if (exportRunIdRef.current !== runId) return;
+        const controller = new AbortController();
+        statusAbortRef.current = controller;
         try {
-          const statusRes = await fetch(`/api/export/status?id=${jobId}`);
+          const statusRes = await fetch(`/api/export/status?id=${jobId}`, { signal: controller.signal });
+          if (exportRunIdRef.current !== runId) return;
           if (!statusRes.ok) throw new Error("Failed to get export status");
           
           const statusData = await statusRes.json() as ExportStatus;
+          if (exportRunIdRef.current !== runId) return;
           
           if (statusData.status === 'completed') {
+            statusAbortRef.current = null;
             // Trigger download via the download endpoint
             const download = document.createElement('a');
             download.href = `/api/export/download?id=${encodeURIComponent(jobId)}`;
@@ -446,22 +709,23 @@ export default function VideoEditor() {
               setExportStatus(`${statusData.stage || 'Rendering video'}${progress}. You can keep editing while it finishes.`);
             }
             // Still processing, poll again in 3 seconds
-            setTimeout(pollStatus, 3000);
+            pollTimerRef.current = setTimeout(pollStatus, 3000);
           }
         } catch (e: unknown) {
-           trackEvent('export_failed', { stage: 'render_or_download' });
-           notify(`Export Error: ${getErrorMessage(e)}`, 'error');
-           setExportStatus(null);
-           setIsExporting(false);
+          if (exportRunIdRef.current !== runId || uploadCancelledRef.current) return;
+          statusAbortRef.current = null;
+          trackEvent('export_failed', { stage: 'render_or_download' });
+          notify(`Export Error: ${getErrorMessage(e)}`, 'error');
+          setExportStatus(null);
+          setIsExporting(false);
         }
       };
       
       // Start polling
-      setTimeout(pollStatus, 2000);
+      pollTimerRef.current = setTimeout(pollStatus, 2000);
       // Notice we do NOT set isExporting(false) here, we wait for the polling to finish!
     } catch (err: unknown) {
-      if (uploadCancelledRef.current) {
-        trackEvent('export_cancelled', { stage: 'upload' });
+      if (exportRunIdRef.current !== runId || uploadCancelledRef.current) {
         uploadCancelledRef.current = false;
         return;
       }
@@ -494,25 +758,44 @@ export default function VideoEditor() {
         
          {/* Compact workspace header: project format, history and export stay available. */}
          <div className="h-14 w-full bg-neutral-950 border-b border-neutral-800 flex items-center gap-1.5 px-2.5 sm:px-4 flex-shrink-0 z-10">
-            <Link href="/" aria-label="Return to NexusCut home" title="Return to NexusCut home" className="min-w-0 flex-1 font-bold text-sm bg-gradient-to-r from-indigo-400 to-purple-500 bg-clip-text text-transparent truncate hover:opacity-80 transition-opacity">
-              NexusCut
+            <Link href="/" aria-label="Return to NexusCut home" title="Return to NexusCut home" className="min-w-0 flex-1 flex items-center gap-1.5 hover:opacity-80 transition-opacity">
+              <img src="/logo.jpg" alt="NexusCut" className="w-7 h-7 rounded-lg object-cover border border-neutral-800 shrink-0" />
+              <span className="font-bold text-sm bg-gradient-to-r from-indigo-400 to-purple-500 bg-clip-text text-transparent truncate">NexusCut</span>
             </Link>
             <select aria-label="Video format" value={aspectRatio} onChange={(e) => setAspectRatio(e.target.value as '9:16' | '16:9' | '1:1')} className="w-[62px] sm:w-[78px] rounded-md border border-neutral-700 bg-neutral-900 px-1.5 py-1.5 text-[10px] font-bold text-neutral-200 outline-none">
               <option value="9:16">9:16</option><option value="16:9">16:9</option><option value="1:1">1:1</option>
             </select>
             <button onClick={undo} disabled={past.length === 0} aria-label="Undo" className="grid h-8 w-8 place-items-center rounded-md text-neutral-400 hover:bg-white/10 hover:text-white disabled:opacity-30"><Undo className="h-4 w-4" /></button>
             <button onClick={redo} disabled={future.length === 0} aria-label="Redo" className="grid h-8 w-8 place-items-center rounded-md text-neutral-400 hover:bg-white/10 hover:text-white disabled:opacity-30"><Redo className="h-4 w-4" /></button>
+            <button onClick={handleStartOver} aria-label="Start over" title="Start over (clear timeline & media)" className="grid h-8 w-8 place-items-center rounded-md text-rose-400 hover:bg-rose-500/15 hover:text-rose-200"><Trash2 className="h-4 w-4" /></button>
             <button onClick={handleLocalSave} aria-label="Save project" title="Save a project backup" className="grid h-8 w-8 place-items-center rounded-md text-emerald-300 hover:bg-emerald-500/15 hover:text-emerald-100"><Save className="h-4 w-4" /></button>
+            <label aria-label="Load project" title="Open a saved project (.json)" className="relative grid h-8 w-8 cursor-pointer place-items-center rounded-md text-sky-300 hover:bg-sky-500/15 hover:text-sky-100">
+              <Upload className="h-4 w-4" />
+              <input
+                type="file"
+                aria-label="Choose a saved NexusCut project file"
+                className="sr-only"
+                onChange={handleLoadProjectFile}
+              />
+            </label>
             <Link href="/account" aria-label={account?.authenticated ? 'Open account' : 'Log in'} className="shrink-0 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-2 text-[10px] font-bold text-neutral-200 transition-colors hover:border-indigo-500 hover:text-white">
               {account?.authenticated ? 'Account' : 'Log in'}
             </Link>
-           <button 
-             onClick={() => setIsExportSheetOpen(true)} 
-             disabled={isExporting} 
-             className={`px-3 py-2 rounded-lg ${isExporting ? 'bg-neutral-600' : 'bg-indigo-600'} text-white text-xs font-bold transition-all`}
-           >
-             {isExporting ? 'In queue…' : 'Export'}
-           </button>
+           {isExporting ? (
+             <button
+               onClick={cancelExport}
+               className="px-3 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold transition-all"
+             >
+               Cancel export
+             </button>
+           ) : (
+             <button 
+               onClick={() => setIsExportSheetOpen(true)} 
+               className="px-3 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold transition-all"
+             >
+               Export
+             </button>
+           )}
         </div>
         
         {/* The preview and timeline are the workspace. On a landscape tablet they
@@ -535,7 +818,13 @@ export default function VideoEditor() {
         />
 
         {/* Mobile Drawers */}
-        <MobileBottomSheet isOpen={isSidebarSheetOpen} onClose={() => setIsSidebarSheetOpen(false)} title="Tools & Media">
+        <MobileBottomSheet
+          isOpen={isSidebarSheetOpen}
+          onClose={() => {
+            if (!useEditorStore.getState().isRecordingVoiceover) setIsSidebarSheetOpen(false);
+          }}
+          title="Tools & Media"
+        >
           <Sidebar onMobileActionComplete={handleMobileAction} />
         </MobileBottomSheet>
 
@@ -557,18 +846,19 @@ export default function VideoEditor() {
       {/* ---------------- DESKTOP LAYOUT ---------------- */}
       <div className="hidden xl:flex flex-col h-full w-full">
         {/* Top Navbar for Editor */}
-        <div className="h-14 w-full bg-neutral-950 border-b border-neutral-800 flex items-center px-4 flex-shrink-0 gap-3">
-          <Link href="/" aria-label="Return to NexusCut home" title="Return to NexusCut home" className="flex-shrink-0 text-base font-bold bg-gradient-to-r from-indigo-400 to-purple-500 bg-clip-text text-transparent hover:opacity-80 transition-opacity">
-            NexusCut
+        <div className="h-14 w-full bg-neutral-950 border-b border-neutral-800 flex items-center px-3 flex-shrink-0 gap-2">
+          <Link href="/" aria-label="Return to NexusCut home" title="Return to NexusCut home" className="flex-shrink-0 flex items-center gap-2 hover:opacity-80 transition-opacity">
+            <img src="/logo.jpg" alt="NexusCut" className="w-8 h-8 rounded-lg object-cover border border-neutral-800 shrink-0" />
+            <span className="text-base font-bold bg-gradient-to-r from-indigo-400 to-purple-500 bg-clip-text text-transparent">NexusCut</span>
           </Link>
           {/* Keep the two framing controls outside the horizontally scrollable
               project toolbar. They are essential when recording a tutorial and
               must remain completely visible on laptop-sized desktop screens. */}
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
             <select
               value={aspectRatio}
               onChange={(e) => setAspectRatio(e.target.value as '9:16' | '16:9' | '1:1')}
-              className="rounded-lg border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-xs font-semibold text-neutral-300 hover:border-neutral-500 focus:border-indigo-500 focus:outline-none transition-colors"
+              className="rounded-lg border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs font-semibold text-neutral-300 hover:border-neutral-500 focus:border-indigo-500 focus:outline-none transition-colors"
               title="Video format"
             >
               <option value="9:16">9:16</option>
@@ -578,33 +868,33 @@ export default function VideoEditor() {
             <select
               value={frameMode}
               onChange={(e) => setFrameMode(e.target.value as 'fit' | 'fill')}
-              className="rounded-lg border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-xs font-semibold text-neutral-300 hover:border-neutral-500 focus:border-indigo-500 focus:outline-none transition-colors"
+              className="rounded-lg border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs font-semibold text-neutral-300 hover:border-neutral-500 focus:border-indigo-500 focus:outline-none transition-colors"
               title="Fill crops the edges to fill the canvas. Fit keeps the complete video with black space."
             >
               <option value="fill">Fill screen</option>
               <option value="fit">Fit whole video</option>
             </select>
           </div>
-          <div className="min-w-0 flex-1 flex items-center justify-between gap-4 overflow-x-auto custom-scrollbar">
-          <div className="flex items-center gap-4 flex-shrink-0">
-            <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1 flex items-center justify-between gap-2 overflow-x-auto custom-scrollbar">
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <div className="flex items-center gap-1">
               <button 
                 onClick={undo}
                 disabled={past.length === 0}
-                className="w-8 h-8 rounded hover:bg-white/10 flex items-center justify-center text-neutral-400 disabled:opacity-30 transition-colors"
+                className="w-7 h-7 rounded hover:bg-white/10 flex items-center justify-center text-neutral-400 disabled:opacity-30 transition-colors"
               >
                 <Undo className="w-4 h-4" />
               </button>
               <button 
                 onClick={redo}
                 disabled={future.length === 0}
-                className="w-8 h-8 rounded hover:bg-white/10 flex items-center justify-center text-neutral-400 disabled:opacity-30 transition-colors"
+                className="w-7 h-7 rounded hover:bg-white/10 flex items-center justify-center text-neutral-400 disabled:opacity-30 transition-colors"
               >
                 <Redo className="w-4 h-4" />
               </button>
             </div>
             <div className="h-4 w-[1px] bg-neutral-800" />
-            <button onClick={() => setShowStartHere((visible) => !visible)} className="px-2.5 py-1.5 rounded-full bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/30 text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1.5">
+            <button onClick={() => setShowStartHere((visible) => !visible)} className="px-2 py-1 rounded-full bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/30 text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1">
               <BookOpen className="w-3.5 h-3.5" /> Click here to start
             </button>
             <input 
@@ -614,25 +904,11 @@ export default function VideoEditor() {
               placeholder="Project name"
               aria-label="Project name"
               title="Project name"
-              className="w-36 text-sm font-semibold text-neutral-300 bg-transparent border-b border-transparent hover:border-neutral-700 focus:border-indigo-500 focus:outline-none transition-colors px-1 placeholder:text-neutral-600"
+              className="w-28 text-xs font-semibold text-neutral-300 bg-transparent border-b border-transparent hover:border-neutral-700 focus:border-indigo-500 focus:outline-none transition-colors px-1 placeholder:text-neutral-600"
             />
             <button 
-              onClick={() => {
-                if (window.confirm("Are you sure you want to start over? All unsaved timeline progress will be lost.")) {
-                  const state = useEditorStore.getState();
-                  state.setTracks([
-                    { id: 'video-1', type: 'video', name: 'Main Video', segments: [] },
-                    { id: 'audio-1', type: 'audio', name: 'Audio Track', segments: [] },
-                    { id: 'audio-2', type: 'audio', name: 'Audio FX', segments: [] },
-                    { id: 'text-1', type: 'text', name: 'Captions', segments: [] },
-                    { id: 'effect-1', type: 'effect', name: 'Transitions & Effects', segments: [] },
-                  ]);
-                  state.setCurrentTime(0);
-                  state.setZoomLevel(100);
-                  state.setProjectName("Untitled project");
-                }
-              }}
-              className="ml-2 px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-xs font-medium transition-colors flex items-center gap-1"
+              onClick={handleStartOver}
+              className="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-xs font-medium transition-colors flex items-center gap-1"
             >
               <Trash2 className="w-3 h-3" /> Start Over
             </button>
@@ -640,19 +916,19 @@ export default function VideoEditor() {
               type="button"
               onClick={() => void handleLocalSave()}
               disabled={isSavingLocal}
-              className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-200 border border-emerald-500/30 text-sm font-bold whitespace-nowrap transition-colors flex items-center gap-2 disabled:cursor-wait disabled:opacity-60"
+              className="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-200 border border-emerald-500/30 text-xs font-bold whitespace-nowrap transition-colors flex items-center gap-1.5 disabled:cursor-wait disabled:opacity-60"
               title="Save a local project file. Recorded voiceovers are included; keep imported media available to relink."
             >
-              <Save className="w-4 h-4" /> {isSavingLocal ? 'Saving…' : 'Save project'}
+              <Save className="w-3.5 h-3.5" /> {isSavingLocal ? 'Saving…' : 'Save project'}
             </button>
           </div>
           
-          <div className="flex items-center gap-3 flex-shrink-0">
+          <div className="flex items-center gap-2 flex-shrink-0">
             <select
               value={exportQuality}
               onChange={(e) => setExportQuality(e.target.value as 'fast' | 'high')}
               disabled={isExporting}
-              className="px-3 py-1.5 rounded-lg bg-neutral-900 border border-neutral-700 text-neutral-300 text-sm font-semibold hover:border-neutral-500 focus:border-indigo-500 focus:outline-none transition-colors disabled:opacity-60"
+              className="px-2.5 py-1 rounded-lg bg-neutral-900 border border-neutral-700 text-neutral-300 text-xs font-semibold hover:border-neutral-500 focus:border-indigo-500 focus:outline-none transition-colors disabled:opacity-60"
               title="Fast 540p exports more quickly; High quality uses the best available resolution."
             >
               <option value="fast">Fast (540p)</option>
@@ -661,131 +937,34 @@ export default function VideoEditor() {
 
             <Link 
               href="/tutorial"
-              className="px-3 py-1.5 rounded-full bg-blue-600/20 hover:bg-blue-600/40 text-blue-400 border border-blue-500/30 text-sm font-bold transition-all flex items-center gap-2"
+              className="px-2.5 py-1 rounded-full bg-blue-600/20 hover:bg-blue-600/40 text-blue-400 border border-blue-500/30 text-xs font-bold transition-all flex items-center gap-1.5"
             >
-              <BookOpen className="w-4 h-4" /> Tutorial
+              <BookOpen className="w-3.5 h-3.5" /> Tutorial
             </Link>
-            <button onClick={() => { setFeedbackType('general'); setShowFeedback(true); }} className="hidden lg:flex px-3 py-1.5 rounded-full bg-violet-600/20 hover:bg-violet-600/40 text-violet-300 border border-violet-500/30 text-sm font-bold transition-all items-center gap-2">
-              <MessageSquare className="w-4 h-4" /> Feedback
+            <button onClick={() => { setFeedbackType('general'); setShowFeedback(true); }} className="hidden lg:flex px-2.5 py-1 rounded-full bg-violet-600/20 hover:bg-violet-600/40 text-violet-300 border border-violet-500/30 text-xs font-bold transition-all items-center gap-1.5">
+              <MessageSquare className="w-3.5 h-3.5" /> Feedback
             </button>
 
-            <button className="px-3 py-1.5 rounded bg-white/5 hover:bg-white/10 text-neutral-300 text-sm font-medium transition-colors flex items-center gap-2 relative">
-              <Upload className="w-4 h-4" /> Load project
+            <button className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 text-neutral-300 text-xs font-medium transition-colors flex items-center gap-1.5 relative">
+              <Upload className="w-3.5 h-3.5" /> Load project
               <input 
                 id="nexuscut-local-project-loader"
                 type="file" 
-                accept=".json" 
                 aria-label="Choose a NexusCut project file"
                 className="absolute inset-0 opacity-0 cursor-pointer"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    const reader = new FileReader();
-                    reader.onload = async (ev) => {
-                      try {
-                        const projectData = JSON.parse(ev.target?.result as string) as SavedProject | Track[];
-                        // Version 1 projects were simply an array of tracks.
-                        // Version 2 also preserves Growth Mode hook options.
-                        const loadedTracks = Array.isArray(projectData) ? projectData : projectData.tracks;
-                        if (!Array.isArray(loadedTracks)) throw new Error('Invalid project tracks');
-                        const state = useEditorStore.getState();
-                        const embeddedItems = !Array.isArray(projectData) && Array.isArray(projectData.embeddedMedia)
-                          ? projectData.embeddedMedia.map((saved) => {
-                              const separator = saved.dataUrl.indexOf(',');
-                              if (!saved.dataUrl.startsWith('data:') || separator < 0) throw new Error(`Invalid embedded media: ${saved.name}`);
-                              const binary = atob(saved.dataUrl.slice(separator + 1));
-                              const bytes = new Uint8Array(binary.length);
-                              for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-                              const file = new File([bytes], saved.name, { type: saved.mimeType || 'audio/webm' });
-                              return {
-                                id: saved.id,
-                                name: saved.name,
-                                type: 'audio' as const,
-                                duration: saved.duration,
-                                file,
-                                url: URL.createObjectURL(file),
-                              };
-                            })
-                          : [];
-                        const mediaLibrary = [
-                          ...state.mediaLibrary.filter(item => !embeddedItems.some(embedded => embedded.name === item.name)),
-                          ...embeddedItems,
-                        ];
-                        if (embeddedItems.length) {
-                          state.setMediaLibrary(mediaLibrary);
-                          await import('idb-keyval').then(({ set }) => set('nexuscut-media', mediaLibrary));
-                        }
-                        
-                        const remappedTracks = loadedTracks.map((t: Track) => ({
-                          ...t,
-                          segments: t.segments.map((s: TrackSegment) => {
-                            if (s.src && s.src.startsWith('blob:')) {
-                              // Generated Growth Mode clips retain the original
-                              // file name. Older saved projects called them
-                              // "Growth Mode hook"; safely reconnect those when
-                              // there is only one video in the library.
-                              const videoMedia = mediaLibrary.filter(m => m.type === 'video');
-                              const media = mediaLibrary.find(m => m.name === s.name)
-                                || (s.type === 'video' && s.name === 'Growth Mode hook' && videoMedia.length === 1 ? videoMedia[0] : undefined);
-                              if (media) {
-                                return { ...s, src: media.url };
-                              }
-                            }
-                            return s;
-                          })
-                        }));
-
-                        // Check if any media is still missing (ignore text/effect segments)
-                        const missingMedia = new Set<string>();
-                        remappedTracks.forEach((t: Track) => t.segments.forEach((s: TrackSegment) => {
-                          if (s.type === 'text' || s.type === 'effect' || s.type === 'transition') return;
-                          
-                          if (s.src && s.src.startsWith('blob:') && !mediaLibrary.some(m => m.url === s.src)) {
-                            missingMedia.add(s.name || 'Unknown Media');
-                          }
-                        }));
-
-                        if (missingMedia.size > 0) {
-                          notify(`Warning: Missing media files (${Array.from(missingMedia).join(', ')}). Please drag and drop the original files back into the Media Library sidebar to relink them.`, 'error');
-                        }
-
-                        state.setTracks(remappedTracks);
-                        if (!Array.isArray(projectData)) {
-                          if (typeof projectData.transcriptionText === 'string') state.setTranscriptionText(projectData.transcriptionText);
-                          if (Array.isArray(projectData.transcriptionWords)) state.setTranscriptionWords(projectData.transcriptionWords);
-                        }
-                        if (!Array.isArray(projectData) && Array.isArray(projectData.growthOptions)) {
-                          projectData.growthOptions.forEach((savedOption) => {
-                            const matchingSegment = remappedTracks
-                              .flatMap((track: Track) => track.type === 'video' ? track.segments : [])
-                              .find((segment: TrackSegment) => segment.name === savedOption.sourceName && segment.src);
-                            if (matchingSegment?.src) {
-                              sessionStorage.setItem(
-                                `nexuscut-growth-options:${matchingSegment.src}`,
-                                JSON.stringify({ ...savedOption, source: matchingSegment.src })
-                              );
-                            }
-                          });
-                        }
-                      } catch {
-                        notify("Invalid project file.", 'error');
-                      }
-                    };
-                    reader.readAsText(file);
-                  }
-                }}
+                onChange={handleLoadProjectFile}
               />
             </button>
             <button 
               onClick={handleCloudSync}
               disabled={isSyncing}
-              className={`px-3 py-1.5 rounded ${isSyncing ? 'bg-indigo-900/50 cursor-wait' : 'bg-indigo-600/20 hover:bg-indigo-600/40'} text-indigo-300 border border-indigo-500/30 text-sm font-medium transition-colors flex items-center gap-2`}
+              className={`px-2.5 py-1 rounded ${isSyncing ? 'bg-indigo-900/50 cursor-wait' : 'bg-indigo-600/20 hover:bg-indigo-600/40'} text-indigo-300 border border-indigo-500/30 text-xs font-medium transition-colors flex items-center gap-1.5`}
             >
-              <UploadCloud className="w-4 h-4" /> {isSyncing ? 'Syncing...' : 'Cloud Sync'}
+              <UploadCloud className="w-3.5 h-3.5" /> {isSyncing ? 'Syncing...' : 'Cloud Sync'}
             </button>
             
-            <div className="w-8 h-8 rounded-full bg-indigo-600 flex items-center justify-center text-white relative group cursor-pointer">
-              <User className="w-4 h-4" />
+            <div className="w-7 h-7 rounded-full bg-indigo-600 flex items-center justify-center text-white relative group cursor-pointer">
+              <User className="w-3.5 h-3.5" />
               <div className="absolute top-full right-0 pt-2 w-48 opacity-0 group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto transition-opacity z-50 flex flex-col">
                 <div className="bg-neutral-900 border border-neutral-800 rounded-lg shadow-xl overflow-hidden flex flex-col">
                   <div className="px-4 py-3 border-b border-neutral-800">
@@ -819,21 +998,29 @@ export default function VideoEditor() {
             </div>
           </div>
           </div>
-          <div className="flex flex-shrink-0 items-center gap-2">
-            {account && ['pro', 'agency'].includes(account.planTier) && <Link href={account.planTier === 'agency' ? '/agency' : '/brand-kit'} className="flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-sm font-bold text-amber-200 transition-all hover:bg-amber-500/20 hover:text-white"><Briefcase className="h-4 w-4" />{account.planTier === 'agency' ? 'Client Kits' : 'Brand Kit'}</Link>}
+          <div className="flex flex-shrink-0 items-center gap-1.5">
+            {account && ['pro', 'agency'].includes(account.planTier) && <Link href={account.planTier === 'agency' ? '/agency' : '/brand-kit'} className="flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-bold text-amber-200 transition-all hover:bg-amber-500/20 hover:text-white"><Briefcase className="h-3.5 w-3.5" />{account.planTier === 'agency' ? 'Client Kits' : 'Brand Kit'}</Link>}
             <button 
               onClick={openGrowthMode}
-              className="px-3 py-1.5 rounded-full bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/30 text-sm font-bold transition-all flex items-center gap-2"
+              className="px-2.5 py-1 rounded-full bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/30 text-xs font-bold transition-all flex items-center gap-1.5"
             >
-              <Sparkles className="w-4 h-4" /> Growth Mode <span className="text-[10px] uppercase text-amber-300">Pro</span>
+              <Sparkles className="w-3.5 h-3.5" /> Growth Mode <span className="text-[10px] uppercase text-amber-300">Pro</span>
             </button>
-            <button 
-              onClick={() => setIsExportSheetOpen(true)}
-              disabled={isExporting}
-              className={`px-4 py-1.5 rounded-full ${isExporting ? 'bg-neutral-600 cursor-wait' : 'bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 shadow-lg shadow-indigo-900/20'} text-white border border-indigo-500/30 text-sm font-bold transition-all flex items-center gap-2`}
-            >
-              {isExporting ? 'Export queued…' : 'Export Video'}
-            </button>
+            {isExporting ? (
+              <button
+                onClick={cancelExport}
+                className="px-3.5 py-1.5 rounded-full bg-red-600/90 hover:bg-red-500 text-white border border-red-400/40 text-xs font-bold transition-all flex items-center gap-1.5 shadow-lg shadow-red-950/30"
+              >
+                <X className="w-3.5 h-3.5" /> Cancel export
+              </button>
+            ) : (
+              <button 
+                onClick={() => setIsExportSheetOpen(true)}
+                className="px-3.5 py-1.5 rounded-full bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 shadow-lg shadow-indigo-900/20 text-white border border-indigo-500/30 text-xs font-bold transition-all flex items-center gap-1.5"
+              >
+                Export Video
+              </button>
+            )}
           </div>
         </div>
 
@@ -901,10 +1088,17 @@ export default function VideoEditor() {
 
       {/* Export status stays out of the way so the user can continue editing. */}
       {isExporting && (
-        <div className="absolute left-1/2 top-16 z-50 w-[min(92%,38rem)] -translate-x-1/2 rounded-xl border border-indigo-400/30 bg-indigo-950/95 px-4 py-3 text-center text-sm text-indigo-100 shadow-xl backdrop-blur" role="status">
-          <span className="mr-2 inline-block h-3 w-3 animate-spin rounded-full border-2 border-indigo-300/30 border-t-indigo-200 align-[-1px]" />
-          {exportStatus || 'Your export is being prepared. You can keep editing.'}
-          {exportStatus?.startsWith('Uploading') && <button onClick={cancelUpload} className="ml-3 rounded-md border border-indigo-300/40 px-2 py-1 text-xs font-bold text-indigo-100 hover:bg-indigo-300/15">Cancel upload</button>}
+        <div className="absolute left-1/2 top-16 z-50 flex w-[min(92%,40rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-3 rounded-xl border border-indigo-400/30 bg-indigo-950/95 px-4 py-3 text-center text-sm text-indigo-100 shadow-xl backdrop-blur" role="status">
+          <span>
+            <span className="mr-2 inline-block h-3 w-3 animate-spin rounded-full border-2 border-indigo-300/30 border-t-indigo-200 align-[-1px]" />
+            {exportStatus || 'Preparing your video for upload…'}
+          </span>
+          <button
+            onClick={cancelExport}
+            className="rounded-lg border border-red-400/50 bg-red-500/20 px-3 py-1 text-xs font-bold text-red-100 transition-colors hover:bg-red-500/35"
+          >
+            Cancel export
+          </button>
         </div>
       )}
 

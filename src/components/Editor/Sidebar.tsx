@@ -10,69 +10,20 @@ import CameraRecorderModal from './CameraRecorderModal';
 import ScriptCutModal from './ScriptCutModal';
 import { trackEvent } from '@/lib/analytics';
 import { findSmartCutKeepRanges } from '@/lib/smartCut';
+import { ActiveVoiceoverRecorder, startVoiceoverCapture } from '@/lib/voiceoverRecorder';
 import NextImage from 'next/image';
 
-type VoiceoverCaptionSource = { segment: TrackSegment; file: File };
 type DragPayload = { type: string; name?: string; item?: MediaItem; url?: string; duration?: number };
 type TimedTranscriptionWord = { word: string; start: number; end: number };
 type TranscriptionData = { error?: string; transcription?: { text?: string; words?: TimedTranscriptionWord[] } };
 type BrollSuggestion = { videoUrl?: string; start: number; end: number; query?: string };
 const getErrorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-function encodeMonoWav(audio: AudioBuffer) {
-  const samples = audio.getChannelData(0);
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
-  const view = new DataView(buffer);
-  const writeString = (offset: number, value: string) => [...value].forEach((character, index) => view.setUint8(offset + index, character.charCodeAt(0)));
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + samples.length * 2, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, audio.sampleRate, true);
-  view.setUint32(28, audio.sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeString(36, 'data');
-  view.setUint32(40, samples.length * 2, true);
-  samples.forEach((sample, index) => view.setInt16(44 + index * 2, Math.max(-1, Math.min(1, sample)) * 0x7fff, true));
-  return buffer;
-}
-
-async function buildVoiceoverTimelineForCaptions(sources: VoiceoverCaptionSource[]) {
-  const AudioContextConstructor = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioContextConstructor || typeof OfflineAudioContext === 'undefined') {
-    throw new Error('This browser cannot combine multiple voiceovers for captions. Please use the latest Chrome, Edge, or Safari.');
-  }
-
-  const decoder = new AudioContextConstructor();
-  try {
-    const decoded = await Promise.all(sources.map(async ({ segment, file }) => ({
-      segment,
-      audio: await decoder.decodeAudioData(await file.arrayBuffer()),
-    })));
-    const sampleRate = 44100;
-    const totalDuration = Math.max(...decoded.map(({ segment, audio }) => Math.max(Number(segment.end) || 0, (Number(segment.start) || 0) + audio.duration)), 0.1);
-    const offline = new OfflineAudioContext(1, Math.ceil(totalDuration * sampleRate), sampleRate);
-
-    decoded.forEach(({ segment, audio }) => {
-      const source = offline.createBufferSource();
-      source.buffer = audio;
-      source.connect(offline.destination);
-      const sourceStart = Math.max(0, Number(segment.sourceStart) || 0);
-      const segmentDuration = Math.max(0.01, Number(segment.duration) || Number(segment.end) - Number(segment.start));
-      const playableDuration = Math.min(segmentDuration, Math.max(0.01, audio.duration - sourceStart));
-      source.start(Math.max(0, Number(segment.start) || 0), sourceStart, playableDuration);
-    });
-
-    const rendered = await offline.startRendering();
-    return new File([encodeMonoWav(rendered)], 'NexusCut-voiceover-timeline.wav', { type: 'audio/wav' });
-  } finally {
-    await decoder.close();
-  }
-}
+// Guard IndexedDB hydration to run once on initial page load. On mobile,
+// MobileBottomSheet mounts a fresh <Sidebar> every time the drawer opens;
+// re-hydrating from IndexedDB on each open replaced live working blob: URLs
+// with IDB copies that iOS Safari often fails to decode (blank video canvas).
+let hasHydratedMediaFromIdb = false;
 
 const TABS = [
   { id: 'media', icon: ImageIcon, label: 'Media' },
@@ -98,17 +49,18 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
   const [isScriptCutOpen, setIsScriptCutOpen] = useState(false);
   const [captionSource, setCaptionSource] = useState<'original' | 'voiceover'>('original');
   const [isCameraModalOpen, setIsCameraModalOpen] = useState(false);
-  const [isRecordingVoiceover, setIsRecordingVoiceover] = useState(false);
+  const [voiceoverLevel, setVoiceoverLevel] = useState(0);
   const [voiceoverError, setVoiceoverError] = useState('');
   const [audioNotice, setAudioNotice] = useState('');
   const [isTouchWorkspace, setIsTouchWorkspace] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const voiceoverRecorderRef = useRef<MediaRecorder | null>(null);
-  const voiceoverStreamRef = useRef<MediaStream | null>(null);
+  const voiceoverRecorderRef = useRef<ActiveVoiceoverRecorder | null>(null);
+  const voiceoverStoppingRef = useRef(false);
+  const voiceoverPlaybackArmedRef = useRef(false);
   const voiceoverStartRef = useRef(0);
   const voiceoverStartedAtRef = useRef(0);
   const voiceoverLabelRef = useRef('Voiceover 1');
-  const { mediaLibrary, addMediaItem, removeMediaItem, addSegment, setMediaLibrary, tracks, currentTime, isPlaying, setIsPlaying, selectedSegmentId, selectSegment, updateSegment, transcriptionText, setTranscriptionText, setFrameMode } = useEditorStore();
+  const { mediaLibrary, addMediaItem, removeMediaItem, addSegment, setMediaLibrary, tracks, currentTime, isPlaying, setIsPlaying, isRecordingVoiceover, setIsRecordingVoiceover, selectedSegmentId, selectSegment, updateSegment, transcriptionText, setTranscriptionText, setFrameMode } = useEditorStore();
   const selectedVideoClip = tracks
     .filter(track => track.type === 'video')
     .flatMap(track => track.segments.map(segment => ({ trackId: track.id, segment })))
@@ -172,70 +124,102 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
     return `Voiceover ${highestNumber + 1}`;
   };
 
-  const stopVoiceover = React.useCallback((pausePlayback = true) => {
+  const stopVoiceover = React.useCallback(async (pausePlayback = true) => {
     const recorder = voiceoverRecorderRef.current;
-    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    if (!recorder || voiceoverStoppingRef.current) {
+      if (pausePlayback) setIsPlaying(false);
+      return;
+    }
+    voiceoverStoppingRef.current = true;
+    voiceoverPlaybackArmedRef.current = false;
+    voiceoverRecorderRef.current = null;
     if (pausePlayback) setIsPlaying(false);
-  }, [setIsPlaying]);
+
+    const durationFallback = Math.max(0.1, (Date.now() - voiceoverStartedAtRef.current) / 1000);
+    const label = voiceoverLabelRef.current;
+
+    try {
+      const result = await recorder.stop(label);
+      if (!result.hadAudio || result.duration < 0.05) {
+        setVoiceoverError('No microphone audio was captured. Check that your microphone is not muted and try again.');
+      } else {
+        const safeDuration = Number.isFinite(result.duration) && result.duration > 0 ? result.duration : durationFallback;
+        const url = URL.createObjectURL(result.file);
+        const item = { id: Math.random().toString(36).slice(2, 11), url, type: 'audio' as const, name: label, file: result.file, duration: safeDuration };
+        addMediaItem(item);
+        addSegment('audio-1', {
+          id: Math.random().toString(36).slice(2, 11),
+          trackId: 'audio-1',
+          start: voiceoverStartRef.current,
+          end: voiceoverStartRef.current + safeDuration,
+          duration: safeDuration,
+          type: 'audio',
+          name: label,
+          src: url,
+          volume: 1
+        });
+        setCaptionSource('voiceover');
+        set('nexuscut-media', useEditorStore.getState().mediaLibrary).catch(error => console.error('Failed to preserve recorded voiceover', error));
+      }
+    } catch (stopErr) {
+      console.error('Voiceover stop failed:', stopErr);
+      setVoiceoverError('Could not finish saving the voiceover recording. Please try again.');
+    } finally {
+      setVoiceoverLevel(0);
+      setIsRecordingVoiceover(false);
+      voiceoverStoppingRef.current = false;
+    }
+  }, [addMediaItem, addSegment, setIsPlaying, setIsRecordingVoiceover]);
 
   const startVoiceover = async () => {
     setVoiceoverError('');
     if (!prepareAudioTrack('audio-1', 'Voiceover')) return;
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    if (!navigator.mediaDevices?.getUserMedia) {
       setVoiceoverError('Voice recording is not supported by this browser. Please use the latest Chrome, Edge, or Safari.');
       return;
     }
+
+    // Mute preview playback BEFORE opening the microphone so iPhone Safari
+    // never fights speaker output vs microphone capture on AVAudioSession.
+    voiceoverPlaybackArmedRef.current = false;
+    setIsRecordingVoiceover(true);
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : '';
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      const chunks: BlobPart[] = [];
       const start = resolveVoiceoverStart(useEditorStore.getState().currentTime);
       voiceoverStartRef.current = start;
       voiceoverLabelRef.current = getNextVoiceoverLabel();
+
+      const recorder = await startVoiceoverCapture({
+        onLevel: (level) => setVoiceoverLevel(level),
+      });
+
       voiceoverStartedAtRef.current = Date.now();
-      voiceoverStreamRef.current = stream;
       voiceoverRecorderRef.current = recorder;
-      recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
-      recorder.onstop = () => {
-        const durationFallback = Math.max(0.1, (Date.now() - voiceoverStartedAtRef.current) / 1000);
-        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-        const extension = blob.type.includes('mp4') ? 'm4a' : 'webm';
-        const label = voiceoverLabelRef.current;
-        const file = new File([blob], `${label}.${extension}`, { type: blob.type || 'audio/webm' });
-        const url = URL.createObjectURL(file);
-        const addVoiceoverSegment = (duration: number) => {
-          const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : durationFallback;
-          const item = { id: Math.random().toString(36).slice(2, 11), url, type: 'audio' as const, name: label, file, duration: safeDuration };
-          addMediaItem(item);
-          addSegment('audio-1', { id: Math.random().toString(36).slice(2, 11), trackId: 'audio-1', start: voiceoverStartRef.current, end: voiceoverStartRef.current + safeDuration, duration: safeDuration, type: 'audio', name: label, src: url, volume: 1 });
-          set('nexuscut-media', useEditorStore.getState().mediaLibrary).catch(error => console.error('Failed to preserve recorded voiceover', error));
-        };
-        const probe = document.createElement('audio');
-        probe.preload = 'metadata';
-        probe.onloadedmetadata = () => addVoiceoverSegment(probe.duration);
-        probe.onerror = () => addVoiceoverSegment(durationFallback);
-        probe.src = url;
-        voiceoverStreamRef.current?.getTracks().forEach(track => track.stop());
-        voiceoverStreamRef.current = null;
-        voiceoverRecorderRef.current = null;
-        setIsRecordingVoiceover(false);
-      };
       setIsPlaying(true);
-      recorder.start();
-      setIsRecordingVoiceover(true);
+      voiceoverPlaybackArmedRef.current = true;
     } catch (error: unknown) {
-      setVoiceoverError(error instanceof DOMException && error.name === 'NotAllowedError' ? 'Microphone access was blocked. Allow it in your browser, then try again.' : 'Could not start the microphone. Please check your microphone and try again.');
+      setIsRecordingVoiceover(false);
+      setVoiceoverLevel(0);
+      voiceoverPlaybackArmedRef.current = false;
+      setVoiceoverError(error instanceof DOMException && error.name === 'NotAllowedError'
+        ? 'Microphone access was blocked. Allow it in your browser, then try again.'
+        : 'Could not start the microphone. Please check your microphone and try again.');
     }
   };
 
   useEffect(() => () => {
-    if (voiceoverRecorderRef.current?.state !== 'inactive') voiceoverRecorderRef.current?.stop();
-    voiceoverStreamRef.current?.getTracks().forEach(track => track.stop());
+    if (voiceoverRecorderRef.current) {
+      voiceoverRecorderRef.current.cancel();
+      voiceoverRecorderRef.current = null;
+      voiceoverPlaybackArmedRef.current = false;
+      useEditorStore.getState().setIsRecordingVoiceover(false);
+    }
   }, []);
 
   useEffect(() => {
-    if (isRecordingVoiceover && !isPlaying) stopVoiceover(false);
+    if (isRecordingVoiceover && voiceoverPlaybackArmedRef.current && !isPlaying) {
+      void stopVoiceover(false);
+    }
   }, [isRecordingVoiceover, isPlaying, stopVoiceover]);
 
   useEffect(() => {
@@ -253,11 +237,25 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
   }, []);
 
   useEffect(() => {
+    if (hasHydratedMediaFromIdb) return;
+    hasHydratedMediaFromIdb = true;
+    // Never overwrite live in-memory media / working blob: URLs with IDB copies.
+    if (useEditorStore.getState().mediaLibrary.length > 0) return;
+
     get('nexuscut-media').then((files: MediaItem[] | undefined) => {
+      if (useEditorStore.getState().mediaLibrary.length > 0) return;
       if (files && files.length > 0) {
         const hydratedFiles = files
           .filter(item => item.file) // iOS Safari often loses File objects in IndexedDB
-          .map(item => ({ ...item, url: URL.createObjectURL(item.file as File) }));
+          .map(item => {
+            const rawFile = item.file as File;
+            // Ensure iOS Safari has a valid MIME type when restoring from IDB
+            const fallbackType = item.type === 'video' ? 'video/mp4' : item.type === 'audio' ? 'audio/wav' : rawFile.type;
+            const typedFile = (!rawFile.type && fallbackType)
+              ? new File([rawFile], rawFile.name || item.name, { type: fallbackType })
+              : rawFile;
+            return { ...item, file: typedFile, url: URL.createObjectURL(typedFile) };
+          });
         setMediaLibrary(hydratedFiles);
 
         // Blob URLs expire when a browser reloads. Reconnect the restored
@@ -282,21 +280,51 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
     }).catch(err => console.error('Failed to load media from IDB', err));
   }, [setMediaLibrary]);
 
-  const processFile = (file: File, explicitDuration?: number, addToTimeline = false) => {
+  const processFile = async (file: File, explicitDuration?: number, addToTimeline = false) => {
     const isVideoTemp = file.type.startsWith('video') || file.name.match(/\.(mp4|mov|webm|mkv)$/i) || (!file.type && !file.name.includes('.'));
-    
-    // iOS Safari refuses to decode blob URLs if the mime type is empty. 
-    // If we suspect it's a video but has no type, wrap it in a properly typed File object.
-    const patchedFile = (isVideoTemp && !file.type) 
-      ? new File([file], file.name || 'video.mp4', { type: 'video/mp4' }) 
-      : file;
-      
+    const resolvedType = file.type || (isVideoTemp ? 'video/mp4' : '');
+
+    // Materialize files <= 150 MB into an in-memory ArrayBuffer immediately while
+    // iOS's temporary Photos picker handle is fresh. Otherwise iOS Chrome/Safari
+    // can evict the sandboxed temp file mid-session and break Export later.
+    let patchedFile: File = file;
+    const MAX_MEMORY_COPY_BYTES = 150 * 1024 * 1024;
+    if (file.size > 0 && file.size <= MAX_MEMORY_COPY_BYTES) {
+      try {
+        const bytes = await file.arrayBuffer();
+        if (bytes.byteLength > 0) {
+          patchedFile = new File([bytes], file.name || (isVideoTemp ? 'video.mp4' : 'media'), { type: resolvedType });
+        }
+      } catch {
+        // Fall back to the original File reference if reading fails
+        if (isVideoTemp && !file.type) {
+          patchedFile = new File([file], file.name || 'video.mp4', { type: 'video/mp4' });
+        }
+      }
+    } else if (isVideoTemp && !file.type) {
+      patchedFile = new File([file], file.name || 'video.mp4', { type: 'video/mp4' });
+    }
+
     const url = URL.createObjectURL(patchedFile);
     const isVideo = patchedFile.type.startsWith('video') || patchedFile.name.match(/\.(mp4|mov|webm|mkv)$/i);
     const isAudio = patchedFile.type.startsWith('audio') || patchedFile.name.match(/\.(mp3|wav|m4a|aac)$/i);
     const type = isVideo ? 'video' : isAudio ? 'audio' : 'image';
     
     const finishImport = (duration: number, thumbnailUrl?: string) => {
+      const stateBefore = useEditorStore.getState();
+      const videoTrackBefore = stateBefore.tracks.find((track) => track.id === 'video-1');
+      // Detect any video segments on the timeline whose source file is missing/broken
+      // (for example, after loading a saved .json project or after iOS evicted a temp file).
+      const hasUnlinkedVideoSegments = type === 'video' && Boolean(
+        videoTrackBefore?.segments.some((seg) => {
+          if (seg.type !== 'video') return false;
+          const linked = stateBefore.mediaLibrary.find(
+            (m) => m.file && (m.url === seg.src || (seg.name && m.name === seg.name))
+          );
+          return !linked;
+        })
+      );
+
       const newItem: MediaItem & { thumbnailUrl?: string } = {
         id: Math.random().toString(36).substr(2, 9),
         url,
@@ -311,6 +339,25 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
       const state = useEditorStore.getState();
       const updatedLibrary = state.mediaLibrary;
       set('nexuscut-media', updatedLibrary).catch(err => console.error('Failed to save to IDB', err));
+
+      if (hasUnlinkedVideoSegments) {
+        // Relink broken/missing video segments in place (even if iOS Photos assigned a
+        // new generated filename on re-pick) instead of appending a duplicate clip.
+        state.updateAllSegments(
+          'video-1',
+          { src: url, name: patchedFile.name },
+          (seg) => {
+            if (seg.type !== 'video') return false;
+            const linked = stateBefore.mediaLibrary.find(
+              (m) => m.file && (m.url === seg.src || (seg.name && m.name === seg.name))
+            );
+            return !linked;
+          }
+        );
+        toast('Video reconnected to your timeline! Ready to export.', 'success');
+        onMobileActionComplete?.('add_media');
+        return;
+      }
 
       if (addToTimeline && type === 'video') {
         const videoTrack = state.tracks.find((track) => track.id === 'video-1');
@@ -329,7 +376,7 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         onMobileActionComplete?.('add_media');
       }
       
-      // Auto-relink any broken segments in the timeline
+      // Auto-relink any broken segments in the timeline matching by filename
       state.tracks.forEach(t => {
         state.updateAllSegments(
           t.id, 
@@ -364,21 +411,26 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         }
       };
       
+      const getValidDuration = () => {
+        if (Number.isFinite(explicitDuration) && explicitDuration! > 0) return explicitDuration!;
+        if (Number.isFinite(media.duration) && media.duration > 0) return media.duration;
+        return 10;
+      };
+
       media.onloadedmetadata = () => {
-        const dur = explicitDuration || media.duration;
-        if (!dur || dur === Infinity || isNaN(dur)) {
+        const rawDur = explicitDuration || media.duration;
+        if (!rawDur || !Number.isFinite(rawDur) || isNaN(rawDur) || rawDur <= 0) {
           media.currentTime = 1000000;
           return;
         }
 
         // Try to generate thumbnail
-        media.currentTime = Math.min(0.5, dur / 2);
+        media.currentTime = Math.min(0.5, rawDur / 2);
       };
       
       media.onseeked = () => {
+        const dur = getValidDuration();
         if (media.currentTime > 999000) {
-           let dur = explicitDuration || media.duration;
-           if (!dur || dur === Infinity || isNaN(dur)) dur = 10;
            media.currentTime = Math.min(0.5, dur / 2);
            return;
         }
@@ -394,21 +446,21 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
             ctx.drawImage(media, 0, 0, canvas.width, canvas.height);
             const thumbUrl = canvas.toDataURL('image/jpeg', 0.5);
             cleanup();
-            finishImport(explicitDuration || media.duration || 10, thumbUrl);
+            finishImport(dur, thumbUrl);
           } else {
             cleanup();
-            finishImport(explicitDuration || media.duration || 10);
+            finishImport(dur);
           }
         } catch {
           cleanup();
-          finishImport(explicitDuration || media.duration || 10);
+          finishImport(dur);
         }
       };
       
       media.onerror = () => {
         cleanup();
         // Fallback if video tag fails to load
-        finishImport(explicitDuration || 10);
+        finishImport(getValidDuration());
       };
       
       // Safety timeout in case seek/load fails
@@ -416,7 +468,7 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         if (!thumbnailGenerated) {
           thumbnailGenerated = true;
           cleanup();
-          finishImport(explicitDuration || media.duration || 10);
+          finishImport(getValidDuration());
         }
       }, 3000);
       
@@ -612,40 +664,47 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
     const liveState = useEditorStore.getState();
     const videoTrack = liveState.tracks.find(t => t.id === 'video-1');
     const audioTrack = liveState.tracks.find(t => t.id === 'audio-1');
-    let firstSeg: TrackSegment | null = null;
-    let sourceSegments: TrackSegment[] = [];
-    let sourceFile: File | null = null;
-    let voiceoverSources: VoiceoverCaptionSource[] = [];
+
+    let effectiveSource = captionSource;
+    const voiceoverSegments = (audioTrack?.segments || [])
+      .filter((segment) => segment.type === 'audio' && segment.src)
+      .sort((a, b) => a.start - b.start);
+    const videoSegments = (videoTrack?.segments || [])
+      .filter(segment => segment.type === 'video' && segment.src)
+      .sort((a, b) => a.start - b.start);
+
+    // If source is set to original video but there are no video clips, auto-select voiceover if available
+    if (effectiveSource === 'original' && videoSegments.length === 0 && voiceoverSegments.length > 0) {
+      effectiveSource = 'voiceover';
+      setCaptionSource('voiceover');
+    }
+
     type CaptionSource = { file: File; segments: TrackSegment[]; label: string; src: string };
     let captionSources: CaptionSource[] = [];
 
-    if (captionSource === 'voiceover') {
-      const voiceovers = (audioTrack?.segments || [])
-        .filter((segment) => segment.type === 'audio' && segment.src)
-        .sort((a, b) => a.start - b.start);
-      if (voiceovers.length === 0) return toast('Record or add a voiceover first, then choose Voiceover as the caption source.');
+    if (effectiveSource === 'voiceover') {
+      if (voiceoverSegments.length === 0) return toast('Record or add a voiceover first, then choose Voiceover as the caption source.');
 
-      // Treat every voiceover clip as a single timeline source. The previous
-      // behavior picked one clip under the playhead, so later narration was
-      // silently absent from both the transcript and caption track.
-      voiceoverSources = voiceovers.map((segment) => {
-        const voiceoverMedia = liveState.mediaLibrary.find(item => item.url === segment.src && item.file);
-        return voiceoverMedia?.file ? { segment, file: voiceoverMedia.file } : null;
-      }).filter((source): source is VoiceoverCaptionSource => source !== null);
-      if (voiceoverSources.length !== voiceovers.length) {
-        return toast('Cannot find one or more original voiceover recordings. Please add the missing recording back into Media, then generate captions.');
-      }
-      // The actual merged file is created after the progress UI is visible.
-      sourceFile = voiceoverSources[0].file;
-    } else {
-      if (!videoTrack || videoTrack.segments.length === 0) return toast('Please add a video to the timeline first!');
-      const timelineSegments = [...videoTrack.segments]
-        .filter(segment => segment.type === 'video' && segment.src)
-        .sort((a, b) => a.start - b.start);
-      if (timelineSegments.length === 0) return toast('Please add a video with its original file to the timeline first!');
-      firstSeg = timelineSegments[0];
       const groups = new Map<string, TrackSegment[]>();
-      timelineSegments.forEach(segment => {
+      voiceoverSegments.forEach(segment => {
+        const key = segment.src as string;
+        groups.set(key, [...(groups.get(key) || []), segment]);
+      });
+      const missing: string[] = [];
+      captionSources = [...groups.entries()].map(([src, segments]) => {
+        const mediaItem = liveState.mediaLibrary.find(m => m.url === src && m.file)
+          || liveState.mediaLibrary.find(m => m.name === segments[0].name && m.file);
+        if (!mediaItem?.file) {
+          missing.push(segments[0].name || 'voiceover');
+          return null;
+        }
+        return { file: mediaItem.file, segments, label: mediaItem.name || segments[0].name || 'voiceover', src };
+      }).filter((source): source is CaptionSource => source !== null);
+      if (missing.length > 0) return toast(`Cannot find original voiceover recording${missing.length === 1 ? '' : 's'} for: ${missing.join(', ')}. Please add them back into Media, then try again.`);
+    } else {
+      if (!videoTrack || videoSegments.length === 0) return toast('Please add a video to the timeline first!');
+      const groups = new Map<string, TrackSegment[]>();
+      videoSegments.forEach(segment => {
         const key = segment.src as string;
         groups.set(key, [...(groups.get(key) || []), segment]);
       });
@@ -660,29 +719,18 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         return { file: mediaItem.file, segments, label: mediaItem.name || segments[0].name || 'video', src };
       }).filter((source): source is CaptionSource => source !== null);
       if (missing.length > 0) return toast(`Cannot find original file${missing.length === 1 ? '' : 's'} for: ${missing.join(', ')}. Add the original file${missing.length === 1 ? '' : 's'} back into Media, then try again.`);
-      sourceSegments = timelineSegments;
     }
 
     setIsProcessing(true);
-    setProgressText('Preparing your video for captions…');
+    setProgressText('Preparing audio for captions…');
     trackEvent('captions_started', {
-      source: captionSource,
-      source_count: captionSource === 'voiceover' ? voiceoverSources.length : captionSources.length
+      source: effectiveSource,
+      source_count: captionSources.length
     });
 
     try {
-      if (captionSource === 'voiceover') {
-        setProgressText(`Combining ${voiceoverSources.length} voiceover recording${voiceoverSources.length === 1 ? '' : 's'}…`);
-        sourceFile = await buildVoiceoverTimelineForCaptions(voiceoverSources);
-        const timelineEnd = Math.max(...voiceoverSources.map(({ segment }) => Number(segment.end) || 0), 0.1);
-        firstSeg = { id: 'voiceover-caption-timeline', trackId: 'audio-1', type: 'audio', start: 0, end: timelineEnd, duration: timelineEnd, sourceStart: 0, src: 'voiceover-timeline' };
-        sourceSegments = [firstSeg];
-        captionSources = [{ file: sourceFile, segments: sourceSegments, label: 'voiceover timeline', src: firstSeg.src || 'voiceover-timeline' }];
-      }
-
-      // Each original file is transcribed separately, then its words are
-      // placed on every matching clip in timeline order. This keeps captions
-      // working across several uploaded clips without losing trim offsets.
+      // Each source file is transcribed separately without silence padding, then
+      // its words are mapped to every matching clip at its exact timeline offset.
       const maxCaptionUploadBytes = 240 * 1024 * 1024;
       const transcribeSource = async (source: CaptionSource, index: number) => {
         if (source.file.size > maxCaptionUploadBytes) {
@@ -694,26 +742,26 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         const formData = new FormData();
         formData.append('file', source.file);
         return await new Promise<TranscriptionData>((resolve, reject) => {
-        const request = new XMLHttpRequest();
-        request.open('POST', '/api/backend-transcribe');
-        request.responseType = 'text';
-        request.upload.onprogress = (event) => {
-          if (!event.lengthComputable) return;
-          const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
-          setProgressText(`Uploading clip ${index + 1} of ${sourceCount} for captions… ${percent}%`);
-        };
-        request.upload.onload = () => setProgressText(`Clip ${index + 1} of ${sourceCount} uploaded. Transcribing speech…`);
-        request.onerror = () => reject(new Error('Caption upload could not reach the server. Please check your connection and try again.'));
-        request.onload = () => {
-          let response: TranscriptionData | null = null;
-          try { response = request.responseText ? JSON.parse(request.responseText) as TranscriptionData : null; } catch {}
-          if (request.status < 200 || request.status >= 300) {
-            reject(new Error(response?.error || `Caption generation failed (${request.status}). Please try again.`));
-            return;
-          }
-          resolve(response || {});
-        };
-        request.send(formData);
+          const request = new XMLHttpRequest();
+          request.open('POST', '/api/backend-transcribe');
+          request.responseType = 'text';
+          request.upload.onprogress = (event) => {
+            if (!event.lengthComputable) return;
+            const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+            setProgressText(`Uploading clip ${index + 1} of ${sourceCount} for captions… ${percent}%`);
+          };
+          request.upload.onload = () => setProgressText(`Clip ${index + 1} of ${sourceCount} uploaded. Transcribing speech…`);
+          request.onerror = () => reject(new Error('Caption upload could not reach the server. Please check your connection and try again.'));
+          request.onload = () => {
+            let response: TranscriptionData | null = null;
+            try { response = request.responseText ? JSON.parse(request.responseText) as TranscriptionData : null; } catch {}
+            if (request.status < 200 || request.status >= 300) {
+              reject(new Error(response?.error || `Caption generation failed (${request.status}). Please try again.`));
+              return;
+            }
+            resolve(response || {});
+          };
+          request.send(formData);
         });
       };
 
@@ -744,21 +792,21 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
             .filter((word) => Number.isFinite(word.start) && Number.isFinite(word.end) && word.word?.trim())
             .sort((a, b) => a.start - b.start)
             .forEach((word) => {
-            // Whisper occasionally marks a spoken word with identical start
-            // and end values. Keep it visible instead of silently dropping it.
-            const wordEnd = Math.max(word.end, word.start + 0.12);
-            const segment = source.segments.find(seg => {
-              const sourceStart = seg.sourceStart ?? 0;
-              const sourceEnd = sourceStart + seg.duration;
-              return word.start < sourceEnd + 0.03 && wordEnd > sourceStart - 0.03;
-            });
-            if (!segment) return; // The word was removed by an edit.
+              // Whisper occasionally marks a spoken word with identical start
+              // and end values. Keep it visible instead of silently dropping it.
+              const wordEnd = Math.max(word.end, word.start + 0.12);
+              const segment = source.segments.find(seg => {
+                const sourceStart = seg.sourceStart ?? 0;
+                const sourceEnd = sourceStart + seg.duration;
+                return word.start < sourceEnd + 0.03 && wordEnd > sourceStart - 0.03;
+              });
+              if (!segment) return; // The word was removed by an edit.
 
-            const sourceStart = segment.sourceStart ?? 0;
-            const start = Math.max(segment.start, segment.start + (Math.max(word.start, sourceStart) - sourceStart));
-            const end = Math.min(segment.end, segment.start + (Math.min(wordEnd, sourceStart + segment.duration) - sourceStart));
-            if (end > start) timedWords.push({ id: crypto.randomUUID(), text: word.word.trim(), start, end, segmentId: segment.id, sourceSrc: source.src });
-          });
+              const sourceStart = segment.sourceStart ?? 0;
+              const start = Math.max(segment.start, segment.start + (Math.max(word.start, sourceStart) - sourceStart));
+              const end = Math.min(segment.end, segment.start + (Math.min(wordEnd, sourceStart + segment.duration) - sourceStart));
+              if (end > start) timedWords.push({ id: crypto.randomUUID(), text: word.word.trim(), start, end, segmentId: segment.id, sourceSrc: source.src });
+            });
         });
         timedWords.sort((a, b) => a.start - b.start);
         state.setTranscriptionWords(timedWords);
@@ -769,9 +817,12 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         const finishPhrase = () => { if (phrase) phrases.push(phrase); phrase = null; };
 
         timedWords.forEach(word => {
-          const hasPause = phrase ? word.start - phrase.end > 0.6 : false;
+          const hasPause = phrase ? word.start - phrase.end > 0.45 : false;
           const startsNewClip = phrase ? word.segmentId !== phrase.segmentId : false;
-          if (phrase && (hasPause || startsNewClip || phrase.words.length >= 3)) finishPhrase();
+          const isTooLong = phrase ? phrase.words.length >= 5 || (phrase.words.join(' ') + ' ' + word.text).length > 32 : false;
+          const isMidLengthWithComma = phrase ? phrase.words.length >= 3 && /[,;]$/.test(phrase.words[phrase.words.length - 1]) : false;
+
+          if (phrase && (hasPause || startsNewClip || isTooLong || isMidLengthWithComma)) finishPhrase();
           if (!phrase) phrase = { words: [], start: word.start, end: word.end, segmentId: word.segmentId, sourceSrc: word.sourceSrc };
           phrase.words.push(word.text);
           phrase.end = Math.max(phrase.end, word.end);
@@ -785,7 +836,10 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         phrases.forEach((caption, index) => {
           const nextStart = phrases[index + 1]?.start ?? Infinity;
           const start = Math.max(caption.start, previousEnd + 0.02);
-          const end = Math.max(start + 0.12, Math.min(caption.end, nextStart - 0.02));
+          // Allow caption to linger comfortably so viewers can read it, but end cleanly before next phrase
+          const naturalEnd = Math.max(caption.end + 0.35, start + Math.min(2.5, Math.max(0.8, caption.words.length * 0.3)));
+          const maxAllowedEnd = nextStart !== Infinity ? nextStart - 0.04 : caption.end + 0.6;
+          const end = Math.max(start + 0.2, Math.min(naturalEnd, maxAllowedEnd));
           previousEnd = end;
           const newId = Math.random().toString(36).substr(2, 9);
           if (!firstCaptionId) firstCaptionId = newId;
@@ -812,7 +866,7 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
       }
     } catch (err: unknown) {
       console.error(err);
-      trackEvent('captions_failed', { source: captionSource });
+      trackEvent('captions_failed', { source: effectiveSource });
       toast(`Error generating captions: ${getErrorMessage(err)}`);
     } finally {
       setIsProcessing(false);
@@ -1039,7 +1093,7 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
                   Voiceover
                 </button>
               </div>
-              {captionSource === 'voiceover' && <p className="mt-2 text-[11px] leading-4 text-neutral-500">All voiceover recordings on the Audio track are combined and captioned in timeline order.</p>}
+              {captionSource === 'voiceover' && <p className="mt-2 text-[11px] leading-4 text-neutral-500">All voiceover recordings on the Audio track are captioned at their exact timeline position.</p>}
             </div>
 
             <button 
@@ -1277,9 +1331,20 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-300"><Mic className="h-4 w-4" /></div>
                 <div><h3 className="text-sm font-bold text-white">Record voiceover</h3><p className="mt-1 text-xs leading-5 text-neutral-300">Place the playhead where narration should begin, then record while the video plays. Your voiceover is added to the Audio track automatically.</p></div>
               </div>
-              <button onClick={() => isRecordingVoiceover ? stopVoiceover() : startVoiceover()} className={`mt-4 flex w-full items-center justify-center gap-2 rounded-lg py-2.5 text-sm font-bold text-white transition-colors ${isRecordingVoiceover ? 'bg-rose-600 hover:bg-rose-500' : 'bg-indigo-600 hover:bg-indigo-500'}`}>
+              <button onClick={() => { if (isRecordingVoiceover) void stopVoiceover(); else void startVoiceover(); }} className={`mt-4 flex w-full items-center justify-center gap-2 rounded-lg py-2.5 text-sm font-bold text-white transition-colors ${isRecordingVoiceover ? 'bg-rose-600 hover:bg-rose-500' : 'bg-indigo-600 hover:bg-indigo-500'}`}>
                 {isRecordingVoiceover ? <><Square className="h-4 w-4 fill-current" /> Stop recording</> : <><Mic className="h-4 w-4" /> Record voiceover</>}
               </button>
+              {isRecordingVoiceover && (
+                <div className="mt-2.5 space-y-1.5">
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-neutral-900 border border-neutral-800">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-emerald-500 via-amber-400 to-rose-500 transition-[width] duration-75"
+                      style={{ width: `${Math.max(4, voiceoverLevel)}%` }}
+                    />
+                  </div>
+                  <p className="text-center text-xs font-semibold text-rose-300">Recording… preview audio is muted for clean mic capture.</p>
+                </div>
+              )}
               <button
                 type="button"
                 disabled={!selectedVideoClip || isRecordingVoiceover}
@@ -1289,7 +1354,6 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
                 {selectedVideoIsMuted ? <><Volume2 className="h-4 w-4" /> Restore selected video audio</> : <><VolumeX className="h-4 w-4" /> Mute selected video audio</>}
               </button>
               <p className="mt-2 text-center text-[11px] leading-4 text-neutral-400">{selectedVideoClip ? 'This changes the selected clip’s audio in the final export.' : 'Select a video clip on the timeline first, then mute its original audio.'}</p>
-              {isRecordingVoiceover && <p className="mt-2 text-center text-xs font-semibold text-rose-300">Recording from the current playhead…</p>}
               {voiceoverError && <p className="mt-2 text-xs leading-5 text-rose-300">{voiceoverError}</p>}
             </div>
             <div className="space-y-3 border-t border-neutral-800 pt-4">

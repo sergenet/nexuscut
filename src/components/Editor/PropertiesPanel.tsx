@@ -1,6 +1,7 @@
 import React from 'react';
 import { useEditorStore, Track, TrackSegment } from '@/store/useEditorStore';
-import { Type, Maximize, Bold, Italic, AlignLeft, AlignCenter, AlignRight } from 'lucide-react';
+import { Type, Maximize, Bold, Italic, AlignLeft, AlignCenter, AlignRight, Trash2, Scissors } from 'lucide-react';
+import { toast } from '@/lib/toast';
 
 const FONTS = [
   'Inter', 'Roboto', 'Montserrat', 'Oswald', 'Playfair Display',
@@ -9,6 +10,41 @@ const FONTS = [
   'Space Grotesk', 'Syne', 'Barlow Condensed', 'Fjalla One', 'Exo 2',
 ];
 
+const DEFAULT_TEXT_PLACEHOLDERS = new Set([
+  'NEW HEADLINE',
+  'Subtitle Text',
+  'Body text goes here...',
+]);
+
+/**
+ * When a text box still holds one of the preset placeholder strings, typing
+ * the first character (even on iOS/Android where focus-select is ignored)
+ * replaces the entire placeholder with just the newly entered text, and a
+ * single Backspace clears the whole placeholder.
+ */
+function resolveTextInputChange(prev: string, next: string): string {
+  if (!DEFAULT_TEXT_PLACEHOLDERS.has(prev)) return next;
+  if (next === prev) return next;
+  // Single Backspace/Delete on a preset placeholder clears it completely.
+  if (next.length < prev.length) return '';
+  if (next.startsWith(prev)) return next.slice(prev.length);
+  if (next.endsWith(prev)) return next.slice(0, next.length - prev.length);
+  // Character inserted in the middle of the placeholder on touch devices:
+  let prefixLen = 0;
+  while (prefixLen < prev.length && prev[prefixLen] === next[prefixLen]) prefixLen++;
+  let suffixLen = 0;
+  while (
+    suffixLen < prev.length - prefixLen &&
+    prev[prev.length - 1 - suffixLen] === next[next.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+  if (prefixLen + suffixLen === prev.length) {
+    return next.slice(prefixLen, next.length - suffixLen);
+  }
+  return next;
+}
+
 function SectionLabel({ children }: { children: React.ReactNode }) {
   return (
     <p className="text-[10px] font-bold text-neutral-500 uppercase tracking-widest mb-2">{children}</p>
@@ -16,7 +52,7 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
 }
 
 export default function PropertiesPanel({ onDone }: { onDone?: () => void }) {
-  const { selectedSegmentId, tracks, updateSegment, updateSegmentRealtime, updateAllSegments, selectSegment, videoDuration } = useEditorStore();
+  const { selectedSegmentId, tracks, currentTime, splitSegment, updateSegment, updateSegmentRealtime, updateAllSegments, selectSegment, removeSegment, videoDuration } = useEditorStore();
 
   if (!selectedSegmentId) return null;
 
@@ -42,8 +78,13 @@ export default function PropertiesPanel({ onDone }: { onDone?: () => void }) {
   };
 
   const closePanel = () => {
-    selectSegment(null);
-    onDone?.();
+    // On mobile (when onDone is provided), close the bottom sheet without
+    // losing the selected clip so Split / Delete in the action bar still target it.
+    if (onDone) {
+      onDone();
+    } else {
+      selectSegment(null);
+    }
   };
 
   if (selectedSeg.type === 'text') {
@@ -71,9 +112,22 @@ export default function PropertiesPanel({ onDone }: { onDone?: () => void }) {
               <SectionLabel>Content</SectionLabel>
               <textarea
                 value={selectedSeg.text || ''}
-                onChange={(e) => handleUpdate({ text: e.target.value })}
-                className="w-full h-20 bg-black border border-neutral-800 rounded-lg p-3 text-white text-sm focus:border-indigo-500 focus:outline-none resize-none transition-colors"
-                placeholder="Enter text..."
+                onFocus={(e) => {
+                  const current = e.currentTarget.value;
+                  if (DEFAULT_TEXT_PLACEHOLDERS.has(current)) {
+                    const el = e.currentTarget;
+                    el.select();
+                    window.setTimeout(() => {
+                      try { el.select(); } catch {}
+                    }, 0);
+                  }
+                }}
+                onChange={(e) => {
+                  const nextText = resolveTextInputChange(selectedSeg.text || '', e.target.value);
+                  handleUpdate({ text: nextText });
+                }}
+                className={`w-full h-20 bg-black border border-neutral-800 rounded-lg p-3 text-sm focus:border-indigo-500 focus:outline-none resize-none transition-colors ${DEFAULT_TEXT_PLACEHOLDERS.has(selectedSeg.text || '') ? 'text-neutral-400' : 'text-white'}`}
+                placeholder={selectedSeg.name ? `Type your ${selectedSeg.name.toLowerCase()}...` : 'Enter text...'}
               />
             </div>
 
@@ -374,6 +428,21 @@ export default function PropertiesPanel({ onDone }: { onDone?: () => void }) {
               >
                 <Maximize className="w-4 h-4" /> Stretch to End of Video
               </button>
+
+              <div className="pt-3 border-t border-neutral-800 mt-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    removeSegment(selectedTrack.id, selectedSeg.id);
+                    selectSegment(null);
+                    onDone?.();
+                  }}
+                  className="w-full py-2.5 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 rounded-lg text-sm font-bold transition-colors flex items-center justify-center gap-2"
+                  title="Delete this text from the timeline and canvas"
+                >
+                  <Trash2 className="w-4 h-4" /> Delete Text
+                </button>
+              </div>
             </div>
 
           </div>
@@ -449,6 +518,43 @@ export default function PropertiesPanel({ onDone }: { onDone?: () => void }) {
             Properties for this {selectedSeg.type} are not available yet.
           </div>
         )}
+
+        <div className="pt-4 border-t border-neutral-800 mt-4 space-y-2">
+          {(selectedSeg.type === 'audio' || selectedSeg.type === 'video') && (
+            <button
+              type="button"
+              onClick={() => {
+                const playhead = useEditorStore.getState().currentTime;
+                if (playhead <= selectedSeg.start || playhead >= selectedSeg.end) {
+                  toast('Move the red playhead line inside this clip to split it.');
+                  return;
+                }
+                const rightId = splitSegment(selectedTrack.id, selectedSeg.id, playhead);
+                if (rightId) {
+                  toast('Clip split at playhead.');
+                  onDone?.();
+                }
+              }}
+              disabled={currentTime <= selectedSeg.start || currentTime >= selectedSeg.end}
+              className="w-full py-2.5 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-200 border border-indigo-500/30 rounded-lg text-sm font-bold transition-colors flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+              title="Split this clip at the red playhead"
+            >
+              <Scissors className="w-4 h-4" /> Split at Playhead
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              removeSegment(selectedTrack.id, selectedSeg.id);
+              selectSegment(null);
+              onDone?.();
+            }}
+            className="w-full py-2.5 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 rounded-lg text-sm font-bold transition-colors flex items-center justify-center gap-2"
+            title="Delete this clip"
+          >
+            <Trash2 className="w-4 h-4" /> Delete Clip
+          </button>
+        </div>
       </div>
     </div>
   );

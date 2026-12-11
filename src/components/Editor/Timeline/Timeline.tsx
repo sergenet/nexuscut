@@ -6,7 +6,7 @@ import { DndContext, DragEndEvent, useSensor, useSensors, PointerSensor, closest
 import { MediaItem, Track, TrackSegment, useEditorStore } from '@/store/useEditorStore';
 import TrackRow from './TrackRow';
 import PlayheadController from './PlayheadController';
-import { ZoomIn, ZoomOut, Scissors, Trash, Maximize, Plus } from 'lucide-react';
+import { ZoomIn, ZoomOut, Scissors, Trash, Maximize, Plus, ArrowLeftToLine, ArrowRightToLine } from 'lucide-react';
 
 const MIN_TIMELINE_ZOOM = 0.25;
 type DropPayload = { type: 'media'; item: MediaItem } | { type: 'transition'; name: string } | { type: Exclude<TrackSegment['type'], 'transition'> | 'audio_fx'; name?: string; url?: string; duration?: number };
@@ -19,10 +19,10 @@ export default function Timeline() {
     zoomLevel, 
     setZoomLevel,
     selectedSegmentId,
-    selectSegment,
     removeSegment,
     addSegment,
     splitSegment,
+    trimSegmentAtPlayhead,
     setIsPlaying,
     setTransitionModalOpen,
     setTransitionModalType,
@@ -60,14 +60,13 @@ export default function Timeline() {
   };
 
   // Mobile browsers may restore a nested scroll container after a reload or
-  // sheet transition. Always start the editor at the beginning, and do the
-  // same whenever a newly added video creates another timeline segment.
+  // sheet transition. Start the editor at the beginning when videos are first imported.
   useEffect(() => {
     if (!isMobile) return;
     const videoCount = tracks.find(track => track.id === 'video-1')?.segments.length ?? 0;
-    const shouldReset = videoCount > previousMobileVideoCount.current;
+    const isFirstImport = previousMobileVideoCount.current === 0 && videoCount > 0;
     previousMobileVideoCount.current = videoCount;
-    if (shouldReset || videoCount === 0) {
+    if (isFirstImport) {
       window.requestAnimationFrame(resetMobileTimelineToStart);
       window.setTimeout(resetMobileTimelineToStart, 160);
     }
@@ -205,7 +204,9 @@ export default function Timeline() {
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     isScrubbing.current = true;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
     updateScrubPosition(e);
     setIsPlaying(false); // Pause when starting to scrub
   };
@@ -219,8 +220,23 @@ export default function Timeline() {
     isScrubbing.current = false;
   };
 
-  const handleTimelineClick = () => {
-    // Handled by pointer down/move/up for smooth scrubbing
+  useEffect(() => {
+    const handleGlobalPointerUp = () => {
+      isScrubbing.current = false;
+    };
+    window.addEventListener('pointerup', handleGlobalPointerUp);
+    window.addEventListener('pointercancel', handleGlobalPointerUp);
+    return () => {
+      window.removeEventListener('pointerup', handleGlobalPointerUp);
+      window.removeEventListener('pointercancel', handleGlobalPointerUp);
+    };
+  }, []);
+
+  const handleTimelineClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    // Don't reposition if user clicked an action button, trim handle, or dragging segment
+    if (target.closest('button') || target.closest('[data-draggable="true"]') || target.closest('.cursor-ew-resize')) return;
+    updateScrubPosition(e);
   };
 
   const handleDelete = useCallback(() => {
@@ -245,35 +261,89 @@ export default function Timeline() {
   }, [handleDelete]);
 
   const handleSplit = () => {
-    const currentStateTime = useEditorStore.getState().currentTime;
-    let targetSegment = null;
-    let targetTrack = null;
+    const state = useEditorStore.getState();
+    const currentStateTime = state.currentTime;
+    let targetSegment: TrackSegment | undefined;
+    let targetTrack: Track | undefined;
 
-    if (selectedSegmentId) {
-      targetTrack = tracks.find(t => t.segments.some(s => s.id === selectedSegmentId));
-      if (targetTrack) {
-        targetSegment = targetTrack.segments.find(s => s.id === selectedSegmentId);
-        
-        // If the playhead is outside the selected segment, ignore the selection!
-        if (targetSegment && (currentStateTime <= targetSegment.start || currentStateTime >= targetSegment.end)) {
-          targetSegment = undefined;
+    if (state.selectedSegmentId) {
+      targetTrack = state.tracks.find(t => t.segments.some(s => s.id === state.selectedSegmentId));
+      targetSegment = targetTrack?.segments.find(s => s.id === state.selectedSegmentId);
+
+      if (targetSegment && targetTrack) {
+        if (targetTrack.isLocked) {
+          toast('Unlock this track before splitting.');
+          return;
+        }
+        if (currentStateTime <= targetSegment.start || currentStateTime >= targetSegment.end) {
+          toast('Move the red playhead line inside the selected clip to split it.');
+          return;
         }
       }
-    } 
-    
+    }
+
     if (!targetSegment) {
-      // If nothing valid is selected, find any segment under the playhead on the video track
-      targetTrack = tracks.find(t => t.id === 'video-1');
-      if (targetTrack) {
-        targetSegment = targetTrack.segments.find(s => currentStateTime > s.start && currentStateTime < s.end);
+      // Nothing selected: split the video clip under the playhead, or an unlocked audio clip if none
+      const videoTrackCandidate = state.tracks.find(t => t.id === 'video-1' && !t.isLocked);
+      const videoSeg = videoTrackCandidate?.segments.find(s => currentStateTime > s.start && currentStateTime < s.end);
+      if (videoTrackCandidate && videoSeg) {
+        targetTrack = videoTrackCandidate;
+        targetSegment = videoSeg;
+      } else {
+        for (const t of state.tracks) {
+          if (t.isLocked || t.isHidden) continue;
+          const seg = t.segments.find(s => currentStateTime > s.start && currentStateTime < s.end);
+          if (seg) {
+            targetTrack = t;
+            targetSegment = seg;
+            break;
+          }
+        }
       }
     }
 
     if (targetSegment && targetTrack && !targetTrack.isLocked && currentStateTime > targetSegment.start && currentStateTime < targetSegment.end) {
-      splitSegment(targetTrack.id, targetSegment.id, currentStateTime);
-      // The prominent phone toolbar uses this handler. Clear its temporary
-      // selection after a split so playback is never covered by an X badge.
-      if (window.innerWidth < 1024) selectSegment(null);
+      // splitSegment automatically selects the newly split right half so the user
+      // can immediately see the cut and tap Delete to remove the tail section.
+      const newRightId = splitSegment(targetTrack.id, targetSegment.id, currentStateTime);
+      if (newRightId) {
+        toast('Clip split at playhead. Tap Delete to remove the selected section.');
+      }
+    } else {
+      toast('Move the red playhead line inside a clip to split it.');
+    }
+  };
+
+  const handleTrimAtPlayhead = (side: 'start' | 'end') => {
+    const state = useEditorStore.getState();
+    const playhead = state.currentTime;
+    let targetTrack: Track | undefined;
+    let targetSegment: TrackSegment | undefined;
+
+    if (state.selectedSegmentId) {
+      targetTrack = state.tracks.find(t => t.segments.some(s => s.id === state.selectedSegmentId));
+      targetSegment = targetTrack?.segments.find(s => s.id === state.selectedSegmentId);
+    } else {
+      const videoTrackCandidate = state.tracks.find(t => t.id === 'video-1' && !t.isLocked);
+      const videoSeg = videoTrackCandidate?.segments.find(s => playhead > s.start && playhead < s.end);
+      if (videoTrackCandidate && videoSeg) {
+        targetTrack = videoTrackCandidate;
+        targetSegment = videoSeg;
+      }
+    }
+
+    if (!targetSegment || !targetTrack) {
+      toast('Select a clip first, then move the red playhead where you want to trim.');
+      return;
+    }
+    if (targetTrack.isLocked) {
+      toast('Unlock this track before trimming.');
+      return;
+    }
+    if (!trimSegmentAtPlayhead(targetTrack.id, targetSegment.id, playhead, side)) {
+      toast(`Move the red playhead line inside the clip to trim its ${side}.`);
+    } else {
+      toast(side === 'end' ? 'Trimmed everything after the playhead.' : 'Trimmed everything before the playhead.');
     }
   };
 
@@ -540,10 +610,24 @@ export default function Timeline() {
         <div className="flex items-center gap-2 flex-shrink-0">
           <button 
             onClick={handleSplit}
-            className="px-3 py-1.5 flex items-center gap-2 text-sm font-medium text-neutral-400 hover:text-white hover:bg-neutral-800 rounded transition-colors" 
+            className="px-2.5 py-1.5 flex items-center gap-1.5 text-sm font-medium text-neutral-300 hover:text-white hover:bg-neutral-800 rounded transition-colors whitespace-nowrap" 
             title="Split Clip at Playhead"
           >
             <Scissors className="w-4 h-4" /> Split
+          </button>
+          <button 
+            onClick={() => handleTrimAtPlayhead('end')}
+            className="px-2.5 py-1.5 flex items-center gap-1.5 text-sm font-medium text-amber-300 hover:text-amber-200 hover:bg-amber-500/15 rounded transition-colors whitespace-nowrap" 
+            title="Cut off everything after the red playhead on the selected clip"
+          >
+            <ArrowRightToLine className="w-4 h-4" /> Trim End
+          </button>
+          <button 
+            onClick={() => handleTrimAtPlayhead('start')}
+            className="px-2.5 py-1.5 flex items-center gap-1.5 text-sm font-medium text-neutral-300 hover:text-white hover:bg-neutral-800 rounded transition-colors whitespace-nowrap" 
+            title="Cut off everything before the red playhead on the selected clip"
+          >
+            <ArrowLeftToLine className="w-4 h-4" /> Trim Start
           </button>
           <button 
             onClick={handleDelete}
@@ -644,13 +728,16 @@ export default function Timeline() {
           
           {/* Time Ruler */}
           <div 
-            className="h-8 lg:h-6 flex border-b border-neutral-800 bg-neutral-900 sticky top-0 z-40 shadow-sm cursor-ew-resize touch-none"
+            className="h-9 lg:h-6 flex border-b border-neutral-800 bg-neutral-900 sticky top-0 z-40 shadow-sm cursor-ew-resize touch-none"
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={(e) => {
               handlePointerUp();
-              // Ensure we release capture so they don't get stuck scrubbing
-              e.currentTarget.releasePointerCapture(e.pointerId);
+              try {
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              } catch {}
             }}
             onPointerCancel={handlePointerUp}
           >

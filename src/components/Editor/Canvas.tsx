@@ -3,17 +3,27 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useEditorStore } from '@/store/useEditorStore';
-import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize2, Minimize2 } from 'lucide-react';
+import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize2, Minimize2, Trash2 } from 'lucide-react';
 import { TrackVideo, TrackAudio } from './TrackMedia';
+import { suspendWebAudioPlayback, unlockWebAudioPlayback } from '@/lib/webAudioPlayer';
 
 export default function Canvas() {
-  const { isPlaying, setIsPlaying, currentTime, setCurrentTime, videoDuration, setVideoDuration, tracks, aspectRatio, frameMode, updateSegment, brandKit, brandLogoEnabled, brandLogoPosition, brandLogoSize, brandLogoOpacity } = useEditorStore();
+  const { isPlaying, setIsPlaying, isRecordingVoiceover, currentTime, setCurrentTime, videoDuration, setVideoDuration, tracks, aspectRatio, frameMode, updateSegment, brandKit, brandLogoEnabled, brandLogoPosition, brandLogoSize, brandLogoOpacity, selectedSegmentId, selectSegment, removeSegment } = useEditorStore();
   const requestRef = useRef<number>(0);
   const lastTimeRef = useRef<number>(0);
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const [isMuted, setIsMuted] = useState(false);
+  // Mute preview audio while recording a voiceover so speaker output never
+  // bleeds into the mic or triggers iOS AVAudioSession contention/AEC chopping.
+  const effectiveMuted = isMuted || isRecordingVoiceover;
+
+  useEffect(() => {
+    if (isRecordingVoiceover) {
+      suspendWebAudioPlayback();
+    }
+  }, [isRecordingVoiceover]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [previewScale, setPreviewScale] = useState(1);
 
@@ -60,12 +70,33 @@ export default function Canvas() {
     }
   };
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+        const state = useEditorStore.getState();
+        if (state.selectedSegmentId) {
+          const track = state.tracks.find(t => t.segments.some(s => s.id === state.selectedSegmentId));
+          if (track && !track.isLocked) {
+            state.removeSegment(track.id, state.selectedSegmentId);
+            state.selectSegment(null);
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
   // Filter out hidden tracks for rendering
   const visibleTracks = tracks.filter(t => !t.isHidden);
 
-  // Find active video
+  // Find active video (include exact end boundary while paused so scrubbing
+  // or stopping at the end of a clip keeps the last frame instead of blanking)
   const videoTrack = visibleTracks.find(t => t.type === 'video');
-  const activeVideo = videoTrack?.segments.find(s => currentTime >= s.start && currentTime < s.end);
+  const activeVideo =
+    videoTrack?.segments.find(s => currentTime >= s.start && currentTime < s.end) ||
+    (!isPlaying ? videoTrack?.segments.find(s => currentTime >= s.start && currentTime <= s.end) : undefined);
 
   function handleDurationResolved(actualSourceDuration: number) {
     if (!activeVideo || !Number.isFinite(actualSourceDuration) || actualSourceDuration <= 0) return;
@@ -118,79 +149,42 @@ export default function Canvas() {
     });
   });
 
-  // Sync play state with video element
-  useEffect(() => {
-    if (videoRef.current) {
-      if (isPlaying && isVisibleCanvas()) videoRef.current.play().catch(e => console.log('Playback prevented', e));
-      else videoRef.current.pause();
-      
-      // Sync volume and muted state directly on DOM node
-      videoRef.current.muted = isMuted;
-      if (activeVideo) {
-         videoRef.current.volume = isMuted ? 0 : Math.min(1, Math.max(0, activeVideo.volume ?? 1));
-      } else {
-         videoRef.current.volume = isMuted ? 0 : 1;
-      }
-    }
-  }, [isPlaying, isMuted, activeVideo]);
-
-  // Handle active audio elements play state
+  // Keep track of audio element references for global controls (e.g. pause when hidden)
   const audioRefs = useRef<{ [key: string]: HTMLAudioElement | null }>({});
   useEffect(() => {
     if (!isVisibleCanvas()) {
       allAudioSegments.forEach(audio => audioRefs.current[audio.id]?.pause());
-      return;
     }
+  }, [isPlaying, allAudioSegments]);
 
-    allAudioSegments.forEach(audio => {
-      const el = audioRefs.current[audio.id];
+  const seekMediaToTimeline = React.useCallback((targetTime: number) => {
+    setCurrentTime(targetTime);
+    if (videoRef.current) {
+      const vTrack = visibleTracks.find(t => t.type === 'video');
+      const targetVideo = vTrack?.segments.find(s => targetTime >= s.start && targetTime < s.end);
+      if (targetVideo) {
+        const offset = Math.max(0, targetTime - (targetVideo.start || 0) + (targetVideo.sourceStart || 0));
+        try { videoRef.current.currentTime = offset; } catch {}
+      } else {
+        try { videoRef.current.currentTime = 0; } catch {}
+      }
+    }
+    allAudioSegments.forEach(seg => {
+      const el = audioRefs.current[seg.id];
       if (el) {
-        const isActive = currentTime >= audio.start && currentTime < audio.end;
-        
-        if (isActive) {
-          const expectedVol = isMuted ? 0 : Math.min(1, Math.max(0, audio.volume ?? 1));
-          if (el.volume !== expectedVol) el.volume = expectedVol;
-          
-          const expectedTime = currentTime - audio.start + (audio.sourceStart || 0);
-          // Audio is kept mounted while the timeline moves. Always realign it
-          // after a seek or trim; the former condition was unreachable inside
-          // the playing branch, leaving the clip at its previous source time.
-          if (el.readyState >= 1 && Math.abs(el.currentTime - expectedTime) > 0.2) {
-            el.currentTime = Math.max(0, expectedTime);
-          }
-
-          if (isPlaying) {
-            if (el.paused) el.play().catch(e => console.warn(e));
-          } else if (!el.paused) {
-            el.pause();
-          }
-        } else {
-          if (!el.paused) el.pause();
-        }
+        const target = targetTime >= seg.start && targetTime < seg.end
+          ? targetTime - seg.start + (seg.sourceStart || 0)
+          : (seg.sourceStart || 0);
+        try { el.currentTime = Math.max(0, target); } catch {}
       }
     });
-  }, [isPlaying, isMuted, currentTime, allAudioSegments]);
+  }, [allAudioSegments, visibleTracks, setCurrentTime]);
 
-  // Sync seek state strictly (handles manual seeks while playing and timeline snaps)
   useEffect(() => {
-    if (videoRef.current && activeVideo) {
-      // Calculate precise offset into the current video clip
-      const offset = currentTime - (activeVideo.start || 0) + (activeVideo.sourceStart || 0);
-      
-      if (!isPlaying) {
-        videoRef.current.currentTime = Math.max(0, offset);
-      }
-    }
-  }, [currentTime, isPlaying, activeVideo]);
-
-  // A split mounts a new video element for the next segment. Start that new
-  // element at its source offset even while the timeline is playing; otherwise
-  // the right half briefly starts again from the beginning of the source file.
-  useEffect(() => {
-    if (!videoRef.current || !activeVideo) return;
-    const offset = currentTime - activeVideo.start + (activeVideo.sourceStart ?? 0);
-    videoRef.current.currentTime = Math.max(0, offset);
-  }, [activeVideo?.id]);
+    const handleReset = () => seekMediaToTimeline(0);
+    window.addEventListener('timeline_reset_to_start', handleReset);
+    return () => window.removeEventListener('timeline_reset_to_start', handleReset);
+  }, [seekMediaToTimeline]);
 
   // Simulate playback loop driving the global time
   const animate = (time: number) => {
@@ -199,35 +193,9 @@ export default function Canvas() {
     if (lastTimeRef.current !== undefined) {
       const deltaTime = (time - lastTimeRef.current) / 1000;
       useEditorStore.setState((state) => {
-        let newTime = state.currentTime + deltaTime;
-        
-        // The timeline is the single source of truth. Reading an HTML video's
-        // source time here can jump across a split boundary, because each
-        // segment points into a different offset of the same source file.
+        const newTime = state.currentTime + deltaTime;
 
-        // Gap skipping logic: if newTime falls into a gap where NO segments are present on ANY track,
-        // jump to the start of the next segment.
-        let isGap = true;
-        let nextSegmentStart = Infinity;
-        
-        state.tracks.forEach(track => {
-          track.segments.forEach(seg => {
-            // A transition is a visual overlay only. It must not extend a
-            // segment or alter the timeline's real clip boundaries.
-            if (newTime >= seg.start && newTime < seg.end) {
-              isGap = false; // Something is playing!
-            }
-            if (seg.start > newTime && seg.start < nextSegmentStart) {
-              nextSegmentStart = seg.start;
-            }
-          });
-        });
-
-        if (isGap && nextSegmentStart !== Infinity) {
-          newTime = nextSegmentStart;
-        }
-
-        if (newTime >= state.videoDuration) {
+        if (state.videoDuration > 0 && newTime >= state.videoDuration) {
           // Playback finished, return to start!
           return { currentTime: 0, isPlaying: false };
         }
@@ -277,6 +245,9 @@ export default function Canvas() {
           className="h-full w-auto max-w-full relative flex items-center justify-center overflow-hidden bg-black"
           ref={previewRef}
           style={{ aspectRatio: aspectRatio.replace(':', ' / ') }}
+          onClick={() => {
+            if (selectedSegmentId) selectSegment(null);
+          }}
         >
           {activeVideo && activeVideo.src ? (
             activeVideo.type === 'image' ? (
@@ -293,10 +264,12 @@ export default function Canvas() {
               />
             ) : (
               <TrackVideo
-                key={activeVideo.id}
+                key={activeVideo.src}
                 ref={videoRef}
                 activeVideo={activeVideo}
-                isMuted={isMuted}
+                currentTime={currentTime}
+                isPlaying={isPlaying}
+                isMuted={effectiveMuted}
                 frameMode={frameMode}
                 onDurationResolved={handleDurationResolved}
               />
@@ -311,6 +284,7 @@ export default function Canvas() {
           )}
 
           {activeTexts.map(textSeg => {
+            const isSelected = selectedSegmentId === textSeg.id;
             const encodedRetentionMatch = textSeg.text?.match(/^(.*)\[\[([^\]]+)\]\](.*)$/);
             const retentionParts = textSeg.retentionWords?.length
               ? textSeg.retentionWords.map((word, index) => ({ word, active: index === textSeg.activeWordIndex }))
@@ -330,7 +304,13 @@ export default function Canvas() {
             return (
               <div
                 key={textSeg.id}
-                className="absolute pointer-events-none whitespace-pre-wrap"
+                onClick={(e) => {
+                  if (!isPlaying) {
+                    e.stopPropagation();
+                    selectSegment(textSeg.id);
+                  }
+                }}
+                className={`absolute whitespace-pre-wrap transition-shadow ${isPlaying ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer select-none'} ${isSelected && !isPlaying ? 'ring-2 ring-indigo-500 ring-offset-2 ring-offset-black/50 rounded-md' : 'hover:ring-1 hover:ring-white/40'}`}
                 style={{
                   left: `${textSeg.x ?? 50}%`,
                   top: `${textSeg.y ?? 50}%`,
@@ -346,10 +326,32 @@ export default function Canvas() {
                   lineHeight: textSeg.lineHeight ?? 1.2,
                   textShadow: shadow,
                   ...textStroke,
-                  zIndex: 20,
+                  zIndex: isSelected ? 40 : 20,
                   maxWidth: '90%',
                 }}
               >
+                {isSelected && !isPlaying && (
+                  <div
+                    className="absolute -top-9 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-black/90 border border-neutral-700 shadow-xl rounded-full px-2.5 py-1 text-xs z-50 pointer-events-auto"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <span className="text-[10px] font-bold text-neutral-300 select-none">{textSeg.name || 'Text'}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const track = tracks.find(t => t.segments.some(s => s.id === textSeg.id));
+                        removeSegment(track?.id || textSeg.trackId, textSeg.id);
+                        selectSegment(null);
+                      }}
+                      className="p-1 rounded-full bg-rose-600 hover:bg-rose-500 text-white transition-colors"
+                      title="Delete text on canvas"
+                      aria-label="Delete text"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
                 <span className="inline-block">
                   {retentionParts?.length
                     ? retentionParts.map((part, index) => <React.Fragment key={`${textSeg.id}-${index}`}><span style={{ color: part.active ? (brandKit?.secondaryColor || '#FFD400') : (brandKit?.primaryColor || '#FFFFFF'), fontSize: part.active ? '1.12em' : '1em' }}>{part.word}</span>{index < retentionParts.length - 1 ? ' ' : ''}</React.Fragment>)
@@ -373,13 +375,16 @@ export default function Canvas() {
         </div>
 
         {/* Audio Elements (Hidden but Preloaded) */}
-        {React.useMemo(() => allAudioSegments.map(audioSeg => (
-            <TrackAudio 
-              key={audioSeg.id}
-              audioSeg={audioSeg}
-              onRef={(el) => { audioRefs.current[audioSeg.id] = el; }}
-            />
-        )), [allAudioSegments])}
+        {allAudioSegments.map(audioSeg => (
+          <TrackAudio 
+            key={audioSeg.id}
+            audioSeg={audioSeg}
+            currentTime={currentTime}
+            isPlaying={isPlaying}
+            isMuted={effectiveMuted}
+            onRef={(el) => { audioRefs.current[audioSeg.id] = el; }}
+          />
+        ))}
 
         {/* Timecode Overlay */}
         <div className="absolute top-4 right-4 bg-black/60 backdrop-blur-md px-3 py-1 rounded-md text-emerald-400 font-mono text-sm border border-neutral-800 z-40">
@@ -399,24 +404,62 @@ export default function Canvas() {
         <div className="flex items-center justify-center gap-3 md:gap-6 max-sm:landscape:gap-0">
           <button 
             onClick={() => {
-              setCurrentTime(0);
+              seekMediaToTimeline(0);
               if (window.innerWidth < 1024) window.dispatchEvent(new Event('timeline_reset_to_start'));
             }}
             className="text-neutral-400 hover:text-white transition-colors max-sm:landscape:hidden"
+            title="Send timeline to beginning"
           >
             <SkipBack className="h-4 w-4 sm:h-5 sm:w-5" />
           </button>
           
           <button 
-            onClick={() => setIsPlaying(!isPlaying)}
+            onClick={() => {
+              if (!isPlaying) {
+                const rewinding = videoDuration > 0 && currentTime >= videoDuration - 0.05;
+                const startAt = rewinding ? 0 : currentTime;
+                if (rewinding) {
+                  seekMediaToTimeline(0);
+                }
+                // Trigger play() and unlock Web Audio synchronously inside the tap
+                // gesture so iOS Safari plays both unmuted <video> and Web Audio
+                // voiceover tracks simultaneously without pausing either.
+                unlockWebAudioPlayback();
+                const vid = videoRef.current;
+                if (vid && vid.paused) {
+                  const targetVideo = videoTrack?.segments.find(s => startAt >= s.start && startAt < s.end);
+                  if (targetVideo) {
+                    const offset = Math.max(0, startAt - (targetVideo.start || 0) + (targetVideo.sourceStart || 0));
+                    if (Math.abs(vid.currentTime - offset) > 0.04) {
+                      try { vid.currentTime = offset; } catch {}
+                    }
+                    vid.play().catch(() => {});
+                  }
+                }
+                allAudioSegments.forEach(seg => {
+                  const el = audioRefs.current[seg.id];
+                  if (el && el.paused && startAt >= seg.start && startAt < seg.end) {
+                    const target = Math.max(0, startAt - seg.start + (seg.sourceStart || 0));
+                    if (Math.abs(el.currentTime - target) > 0.04) {
+                      try { el.currentTime = target; } catch {}
+                    }
+                    el.play().catch(() => {});
+                  }
+                });
+                setIsPlaying(true);
+              } else {
+                setIsPlaying(false);
+              }
+            }}
             className="flex h-9 w-9 items-center justify-center rounded-full bg-indigo-600 text-white shadow-lg shadow-indigo-900/50 transition-all hover:scale-105 hover:bg-indigo-500 active:scale-95 sm:h-10 sm:w-10 max-sm:landscape:h-9 max-sm:landscape:w-9"
           >
             {isPlaying ? <Pause className="h-4 w-4 sm:h-5 sm:w-5" /> : <Play className="ml-0.5 h-4 w-4 sm:ml-1 sm:h-5 sm:w-5" />}
           </button>
 
           <button 
-            onClick={() => setCurrentTime(videoDuration)}
+            onClick={() => seekMediaToTimeline(videoDuration)}
             className="text-neutral-400 hover:text-white transition-colors max-sm:landscape:hidden"
+            title="Send timeline to end"
           >
             <SkipForward className="h-4 w-4 sm:h-5 sm:w-5" />
           </button>
