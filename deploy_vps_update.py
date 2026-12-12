@@ -32,7 +32,21 @@ LIVE_VERIFY_TIMEOUT = int(os.environ.get("LIVE_VERIFY_TIMEOUT", "90"))
 # Everything the server needs to rebuild the site. src/ is the app; route
 # handlers read columns that only exist in schema.prisma, so shipping it keeps
 # the deployed Prisma client and the database in step.
-DEPLOYED_PATHS = ["src", "package.json", "next.config.mjs", "prisma/schema.prisma"]
+# The homepage showcase streams this from /public. It is listed on its own
+# rather than shipping all of public/ (57 MB of ffmpeg, brand kits and template
+# art that would be re-uploaded on every deploy). Left out of this list,
+# `git archive` omits it from the tarball and the page points at a file the
+# server never received -- which is exactly how /demo.mp4 came to 404 live
+# while working in local dev.
+DEPLOYED_STATIC_ASSETS = ["public/demo.mp4", "public/demo-poster.jpg"]
+
+DEPLOYED_PATHS = [
+    "src",
+    "package.json",
+    "next.config.mjs",
+    "prisma/schema.prisma",
+    *DEPLOYED_STATIC_ASSETS,
+]
 
 
 def git(*args):
@@ -298,6 +312,19 @@ with urllib.request.urlopen(req, timeout=15) as r:
     # Specs & Processing Limits" and this check was never updated.
     print("Homepage has Pricing Grid:", "Simple, Transparent Pricing" in home_html or "$12" in home_html)
     print("Homepage has System Specs:", "System Specs" in home_html)
+
+# A video source that 404s is invisible to every other check here: the page
+# renders, the build passes, and only the visitor's browser quietly shows a
+# dead player. The showcase streams these from /public, so assert they answer.
+for asset_path in DEPLOYED_STATIC_ASSETS:
+    asset_url = f"{LIVE_BASE_URL}/{asset_path.split('public/', 1)[1]}"
+    req_asset = urllib.request.Request(asset_url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req_asset, timeout=15) as r:
+            size = r.headers.get("Content-Length")
+            print(f"{asset_url}: {r.status} {r.headers.get('Content-Type')} {size} bytes")
+    except urllib.error.HTTPError as e:
+        print(f"{asset_url}: HTTP {e.code}  <-- the homepage references this; visitors get a dead video")
 
 req_pricing = urllib.request.Request(f"{LIVE_BASE_URL}/pricing", headers={"User-Agent": "Mozilla/5.0"})
 with urllib.request.urlopen(req_pricing, timeout=15) as r:

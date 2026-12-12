@@ -44,6 +44,11 @@ temp_*/
 *.mp4
 *.mov
 *.webm
+# ...except the homepage demo, which is a shipped site asset.
+# deploy_vps_update.py builds its tarball from a commit, so anything git
+# ignores never reaches the server: leaving this ignored made /demo.mp4 load
+# in local dev and 404 in production.
+!public/demo.mp4
 *.tar.gz
 
 # build tarball and QA screen recordings (600MB + 500MB)

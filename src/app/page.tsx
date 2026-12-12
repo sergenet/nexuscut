@@ -4,6 +4,7 @@ import Footer from '@/components/Footer';
 import Link from 'next/link';
 import { ArrowRight, Sparkles, Video, Layers, Scissors, Zap, Type, Music, Check, Cpu, HardDrive, ShieldCheck, Clock, FileVideo, Star, Quote } from 'lucide-react';
 import { socialFor } from '@/lib/social';
+import DemoVideo from '@/components/DemoVideo';
 
 export const metadata = {
   openGraph: socialFor('/'),
@@ -91,16 +92,29 @@ export default function HomePage() {
                 <div className="absolute inset-0 flex flex-col">
                   {/* Mock Video Player Area */}
                   <div className="flex-1 bg-black flex items-center justify-center relative overflow-hidden">
-                    <video 
-                      autoPlay 
-                      loop 
-                      muted 
-                      playsInline 
-                      className="absolute inset-0 w-full h-full object-cover opacity-60 mix-blend-screen"
+                    {/* This mock is decorative, so it renders as CSS rather than a
+                        <video>. Its previous source was a clip in Google's public
+                        sample bucket, which was made private: the request returned
+                        403, leaving a black box behind the animated captions. The
+                        real product footage lives in the showcase below, and a
+                        painted background here costs no bytes and cannot 404. */}
+                    <div
+                      aria-hidden
+                      className="absolute inset-0 overflow-hidden"
+                      style={{
+                        background:
+                          'radial-gradient(ellipse at 50% -10%, rgba(99,102,241,0.5), transparent 62%), radial-gradient(ellipse at 15% 85%, rgba(192,38,211,0.3), transparent 58%), linear-gradient(165deg, #0b0b16, #050508)',
+                      }}
                     >
-                      {/* Using a placeholder URL for visual effect */}
-                      <source src="https://storage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4" type="video/mp4" />
-                    </video>
+                      <div
+                        className="absolute inset-0 opacity-10"
+                        style={{
+                          backgroundImage:
+                            'linear-gradient(rgba(255,255,255,0.55) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.55) 1px, transparent 1px)',
+                          backgroundSize: '46px 46px',
+                        }}
+                      />
+                    </div>
                     
                     {/* Animated Emojis */}
                     <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
@@ -423,26 +437,7 @@ export default function HomePage() {
               </div>
               
               {/* Interactive Video Player / Demo Frame */}
-              <div className="relative rounded-xl overflow-hidden bg-black/60 border border-white/10 aspect-video flex items-center justify-center group shadow-2xl">
-                <video
-                  className="w-full h-full object-contain"
-                  controls
-                  playsInline
-                  preload="metadata"
-                  poster="/og-image.jpg"
-                >
-                  <source src="/demo.mp4" type="video/mp4" />
-                  Your browser does not support the video tag.
-                </video>
-                {/* Visual guidance for editor demo */}
-                <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center p-6 text-center bg-black/40 backdrop-blur-[2px]">
-                  <div className="w-16 h-16 rounded-full bg-indigo-600/90 text-white flex items-center justify-center mb-4 shadow-lg group-hover:scale-105 transition-transform">
-                    <Video className="w-7 h-7" />
-                  </div>
-                  <div className="text-lg font-bold text-white mb-1">Word-By-Word AI Caption Demo</div>
-                  <div className="text-sm text-gray-300 max-w-md">Drop any MP4 or MOV into the NexusCut Editor to preview real-time animated captions, timing cuts, and clean exports without watermarks.</div>
-                </div>
-              </div>
+              <DemoVideo />
             </div>
           </div>
 
