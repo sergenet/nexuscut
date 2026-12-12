@@ -1,6 +1,6 @@
 import React from "react";
 import Link from "next/link";
-import { MessageCircle, Globe, Share2, Mail } from "lucide-react";
+import { Globe, Share2, Mail } from "lucide-react";
 import CookieSettingsButton from "@/components/CookieSettingsButton";
 import NewsletterSubscribeForm from "@/components/NewsletterSubscribeForm";
 
@@ -112,7 +112,9 @@ export default function Footer() {
           </div>
 
           <div className="flex items-center gap-4">
-            <SocialLink href="https://twitter.com/nexuscut" icon={<MessageCircle />} />
+            {/* The X/Twitter entry was removed: the handle it pointed at does not
+                exist (404), so it was a dead link in the footer of every page.
+                Add it back with a real handle once the account is created. */}
             <SocialLink href="https://nexuscut.io" icon={<Globe />} />
             <SocialLink href="https://linkedin.com/company/nexuscut" icon={<Share2 />} />
             <SocialLink href="mailto:support@nexuscut.io" icon={<Mail />} />

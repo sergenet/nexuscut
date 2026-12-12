@@ -15,7 +15,7 @@ export default function LandingPage() {
           <div className="flex gap-4 items-center">
             <a href="https://nexuscut.io/editor" className="text-sm font-medium hover:text-white text-neutral-400">Features</a>
             <a href="https://nexuscut.io/pricing" className="text-sm font-medium hover:text-white text-neutral-400">Pricing</a>
-            <a href="https://app.nexuscut.io" className="bg-indigo-600 hover:bg-indigo-500 text-white px-5 py-2 rounded-full font-medium transition-colors">
+            <a href="/editor" className="bg-indigo-600 hover:bg-indigo-500 text-white px-5 py-2 rounded-full font-medium transition-colors">
               Start Free
             </a>
           </div>
@@ -39,7 +39,7 @@ export default function LandingPage() {
             Build a 9:16 edit with an editable timeline, optional AI-assisted captions, silence removal, and export controls.
           </p>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-            <a href="https://app.nexuscut.io" className="w-full sm:w-auto bg-indigo-600 hover:bg-indigo-500 text-white px-8 py-4 rounded-full font-bold text-lg transition-all flex items-center justify-center gap-2 group shadow-[0_0_40px_-10px_rgba(79,70,229,0.5)] hover:shadow-[0_0_60px_-10px_rgba(79,70,229,0.6)]">
+            <a href="/editor" className="w-full sm:w-auto bg-indigo-600 hover:bg-indigo-500 text-white px-8 py-4 rounded-full font-bold text-lg transition-all flex items-center justify-center gap-2 group shadow-[0_0_40px_-10px_rgba(79,70,229,0.5)] hover:shadow-[0_0_60px_-10px_rgba(79,70,229,0.6)]">
               Start Editing Now <Play className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
             </a>
             <p className="text-neutral-500 text-sm sm:hidden mt-2">No credit card required.</p>
