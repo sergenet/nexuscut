@@ -153,6 +153,33 @@ async function readLastPublish() {
   return { sha, at: when && when.date ? new Date(when.date) : null };
 }
 
+// 4c. Was the server error watch still running this week?
+//
+// error-watch.js leaves a timestamp behind on every run. Without this, a watcher
+// that died would produce the same thing as a healthy one: no email. This note
+// is the only place that difference can show up.
+const WATCH_STATE = process.env.ERROR_WATCH_STATE || path.join(__dirname, 'error-watch-state.json');
+// It runs every half hour; missing three in a row means it has stopped.
+const WATCH_STALE_MINUTES = 90;
+
+function readWatch() {
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(WATCH_STATE, 'utf-8'));
+  } catch {
+    return { state: 'missing' };
+  }
+  if (!data.lastRunAt) return { state: 'missing' };
+  const lastRunAt = new Date(data.lastRunAt);
+  if (Number.isNaN(lastRunAt.getTime())) return { state: 'missing' };
+  const ageMinutes = Math.round((Date.now() - lastRunAt.getTime()) / 60000);
+  return {
+    state: ageMinutes > WATCH_STALE_MINUTES ? 'stale' : 'ok',
+    ageMinutes,
+    runs: data.runs || 0,
+  };
+}
+
 // 5. Plain-English formatting.
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
@@ -173,8 +200,16 @@ function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+// Durations the way a person says them, not as a number of minutes.
+function durationWords(minutes) {
+  if (minutes < 90) return plural(Math.max(minutes, 1), 'minute', 'minutes');
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return plural(hours, 'hour', 'hours');
+  return plural(Math.round(hours / 24), 'day', 'days');
+}
+
 // 6. The note itself.
-function compose({ start, end, runs, probes, version, publish }) {
+function compose({ start, end, runs, probes, version, publish, watch }) {
   const now = new Date();
   const failed = (runs || []).filter((r) => !r.ok);
   const scheduled = (runs || []).filter((r) => r.event === 'schedule').length;
@@ -200,6 +235,11 @@ function compose({ start, end, runs, probes, version, publish }) {
     earlier.push('The check history could not be read this morning, so this note only covers the site as it is right now.');
   } else if (runs.length === 0) {
     earlier.push('None of the automatic checks ran this week. That is worth knowing on its own: nothing was watching the site.');
+  }
+  if (watch.state === 'missing') {
+    earlier.push('The separate watch that emails you when the server itself fails has never run, so nothing is watching for that.');
+  } else if (watch.state === 'stale') {
+    earlier.push(`The separate watch that emails you when the server itself fails stopped ${durationWords(watch.ageMinutes)} ago. Anything that broke since then went unreported.`);
   }
   for (const r of failed) {
     earlier.push(`${fullDate(r.at)}: the ${r.event === 'schedule' ? 'morning' : 'after-update'} check failed.`);
@@ -233,6 +273,9 @@ function compose({ start, end, runs, probes, version, publish }) {
   }
   if (runs && runs.length > 0) {
     lines.push(`- It was watched on ${watched} day${watched === 1 ? '' : 's'} out of 7.`);
+  }
+  if (watch.state === 'ok') {
+    lines.push(`- The watch that emails you when the server itself fails is running: last check ${durationWords(watch.ageMinutes)} ago.`);
   }
   if (current.length === 0) {
     if (publish && publish.at) {
@@ -290,7 +333,10 @@ async function main() {
   log(`probes ${probes.map((p) => `${p.path}=${p.status}${p.healthy ? '' : '!'}`).join(' ')}`);
   log(`runs this week=${runs === null ? 'unreadable' : runs.length}`);
 
-  const note = compose({ start, end, runs, probes, version, publish });
+  const watch = readWatch();
+  log(`error watch: ${watch.state}${watch.ageMinutes !== undefined ? ` (${watch.ageMinutes}m, ${watch.runs} runs)` : ''}`);
+
+  const note = compose({ start, end, runs, probes, version, publish, watch });
 
   if (DRY_RUN) {
     console.log('');

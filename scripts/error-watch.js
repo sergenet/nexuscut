@@ -95,9 +95,14 @@ function readState() {
       offset: Number.isInteger(data.offset) ? data.offset : 0,
       lastAlertAt: data.lastAlertAt || null,
       pending: Array.isArray(data.pending) ? data.pending : [],
+      // Heartbeat for the Monday note: 
+      // a watcher that silently stops looks exactly like a quiet week, so every
+      // run leaves a timestamp behind for something else to check.
+      lastRunAt: data.lastRunAt || null,
+      runs: Number.isInteger(data.runs) ? data.runs : 0,
     };
   } catch {
-    return { offset: 0, lastAlertAt: null, pending: [] };
+    return { offset: 0, lastAlertAt: null, pending: [], lastRunAt: null, runs: 0 };
   }
 }
 
@@ -208,6 +213,9 @@ async function sendNote(messages) {
 // 5. Main.
 async function main() {
   const state = readState();
+  state.lastRunAt = new Date().toISOString();
+  state.runs = (state.runs || 0) + 1;
+
   const { lines, size } = readNewLines(state);
   const found = extractProblems(lines);
 
