@@ -123,6 +123,67 @@ These run from root's crontab on the VPS, not from CI:
 | `scripts/supabase-keepalive.sh` | Every 6 hours | Real query against the mobile database so the free tier does not pause |
 | `scripts/newsletter.js` | Paused | Weekly creator newsletter; its Friday cron entry is commented out until there are deliverable subscribers |
 
+## Restoring the database
+
+The database is a single SQLite file, so a restore is a file replacement — there is no SQL
+dump to replay and no migration to re-run. `scripts/db-backup.py` snapshots the live file
+itself (via SQLite's `.backup`, which is safe while the site is writing), so a copy drops
+straight back into place. That is also why nightly copies are the only protection here: the
+snapshot is held together with the same file the site reads from.
+
+| Where | Path | Kept |
+|---|---|---|
+| On the VPS | `/root/nexuscut-db-backups/nexuscut-YYYY-MM-DD.db.gz` | 5 newest |
+| Off-server (Namecheap FTP) | `NC_FTP_DIR` from `/root/.nexuscut-backup.env` | 14 newest |
+
+Copies are gzipped SQLite files named by UTC date, so `nexuscut-2026-12-11.db.gz` is the
+state of the database at the end of the 11th. Credentials live only in
+`/root/.nexuscut-backup.env`, root-only and outside this repo.
+
+**1. Prove a copy is good before touching anything.** `--verify` downloads the newest
+*remote* copy, checks it opens, and prints its row counts next to the live table:
+
+```bash
+cd /var/www/nexuscut
+python3 scripts/db-backup.py --verify   # ends with "VERIFIED: ..." and exit 0
+```
+
+A count that differs is expected, not a failure — the copy is from last night, so the live
+side has grown. `integrity_check` returning anything but `ok`, or a count of `None`, is the
+signal to try the previous day instead.
+
+**2. Restore.** Stopping the app first matters: replacing the file under a running Node
+process can leave PM2 serving a database it has already closed handles to.
+
+```bash
+cd /var/www/nexuscut
+pm2 stop nexuscut
+
+STAMP=2026-12-11                       # the copy you verified
+gunzip -c /root/nexuscut-db-backups/nexuscut-$STAMP.db.gz > /tmp/restore.db
+sqlite3 /tmp/restore.db "PRAGMA integrity_check;"   # must print ok
+
+mv prisma/dev.db prisma/dev.db.broken-$STAMP       # keep, do not delete yet
+cp /tmp/restore.db prisma/dev.db && rm /tmp/restore.db
+pm2 start nexuscut
+```
+
+`prisma/dev.db` is the path `scripts/db-backup.py` reads, and `DATABASE_URL` in
+`/var/www/nexuscut/.env` must point at the same file. Restoring to `/tmp` and checking it
+there before the `mv` is deliberate: a half-written file in place is worse than the problem
+you are fixing.
+
+**3. Confirm, then clean up.** Sign in, open a project, and check that account and project
+pages load. Keep `prisma/dev.db.broken-*` until you are satisfied — it is the only copy of
+whatever was written after the last nightly snapshot, and rows can still be salvaged from it
+with `sqlite3 prisma/dev.db.broken-$STAMP ".recover"`.
+
+Two things a restore cannot undo. Up to 24 hours of data is lost, so **reconcile purchases
+with the Stripe dashboard** for that window; a subscription paid after the snapshot exists in
+Stripe but not in the restored database. And if the VPS itself is the casualty, take the
+copies from the FTP host instead — `/root/nexuscut-db-backups` went with the machine, and the
+three login values in `/root/.nexuscut-backup.env` are all any FTPS client needs.
+
 ## Testing
 
 There is no unit test suite. The `.cjs` scripts in `scripts/` are manually run harnesses
