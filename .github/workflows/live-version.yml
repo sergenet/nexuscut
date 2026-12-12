@@ -1,17 +1,20 @@
 name: Live version
 
-# One question, on a schedule: is the site serving the last publish?
+# Two questions, on a schedule: is the site up, and is it serving the last publish?
 #
 # Publishing already proves the new version is live at that moment, but nothing
-# watches afterwards. A server reboot onto an older build, or a PM2 process that
-# silently kept the previous copy, would leave the site behind with no signal.
+# watches afterwards. A server reboot onto an older build, a PM2 process that
+# silently kept the previous copy, or a site that stopped answering altogether
+# would all leave customers with a broken site and no signal.
 #
-# The `live` tag is moved by deploy_vps_update.py only after a publish has been
-# confirmed live, so a mismatch here is real drift rather than "code pushed but
-# not published yet" -- which is a normal state and stays quiet.
+# The uptime part asks the homepage and the endpoints customers depend on for a
+# real answer, not just a 200 from an error page. The version part compares the
+# commit the site reports with the `live` tag, which deploy_vps_update.py moves
+# only after a publish has been confirmed live -- so a mismatch is real drift
+# rather than "code pushed but not published yet", which stays quiet.
 #
 # A failed run emails the repo owner the way any failed scheduled workflow does,
-# which is the flag. No secrets are used: the check only reads a public endpoint.
+# which is the flag. No secrets are used: the check only reads public endpoints.
 on:
   schedule:
     # Daily, 06:17 UTC -- off the hour so it does not queue behind everyone
@@ -38,5 +41,5 @@ jobs:
           # The comparison needs the `live` tag, which a shallow clone omits.
           fetch-depth: 0
 
-      - name: Compare the live site with the last published commit
+      - name: Check the site is up and serving the last publish
         run: bash scripts/check-live-version.sh
