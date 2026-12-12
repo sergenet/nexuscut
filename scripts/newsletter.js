@@ -1,8 +1,12 @@
 /**
  * scripts/newsletter.js — Automated Creator Weekly Newsletter Dispatcher for NexusCut.
  *
- * Runs via cron (every Friday at 10:00 AM UTC):
+ * PAUSED (12 Dec 2026): the Friday cron entry is commented out on the VPS until
+ * there are real subscribers. To resume, uncomment this line in `crontab -e`:
  *   0 10 * * 5 cd /var/www/nexuscut && /usr/bin/node scripts/newsletter.js >> scripts/newsletter.log 2>&1
+ *
+ * The script is safe to leave enabled: it exits before spending any OpenAI credits
+ * when the subscriber list holds no deliverable address.
  *
  * Anti-Repetition Architecture:
  *   - Maintains persistent archive of past issues in scripts/newsletter-archive.json
@@ -175,6 +179,16 @@ const CREATOR_PILLARS = [
     theme: 'key-to-fill ratios, rim separation, mobile sensor sweet spots, lens focal choice, and clean background depth',
   },
 ];
+
+// Addresses that can never receive mail: placeholder domains the RFCs reserve for
+// testing, plus the internal mailbox used for delivery smoke tests. Emailing these
+// earns a hard 550 every week, and bounced mail counts against the sending domain's
+// reputation -- which also carries sign-in and password-reset mail.
+const UNDELIVERABLE = /(@example\.(com|org|net)$)|(@.*\.(test|invalid|local|localhost)$)|(^[^@]+@nexuscut\.io$)/i;
+
+function isDeliverable(email) {
+  return typeof email === 'string' && email.includes('@') && !UNDELIVERABLE.test(email);
+}
 
 // Load past issue history
 function loadArchive() {
@@ -446,13 +460,8 @@ async function main() {
     await transporter.verify();
     console.log('[Newsletter] SMTP connection verified successfully.');
 
-    // Generate unique, non-repeating content
-    const content = await generateNewsletterContent();
-    console.log(`[Newsletter] Generated Issue #${content.issueNumber}: "${content.subject}"`);
-    console.log(`[Newsletter] Pillar: ${content.pillar}`);
-    console.log(`[Newsletter] Gear: ${content.gear.join(', ') || 'N/A'}`);
-
-    // Determine recipients
+    // Determine recipients before generating anything: a paid AI call for an issue
+    // nobody will receive is pure waste.
     let recipients = [];
     if (testEmail) {
       recipients = [{ email: testEmail }];
@@ -461,15 +470,25 @@ async function main() {
         select: { email: true },
       });
       const uniqueEmails = Array.from(new Set(entries.map((e) => e.email.trim().toLowerCase())));
-      recipients = uniqueEmails.map((email) => ({ email }));
+      recipients = uniqueEmails.filter(isDeliverable).map((email) => ({ email }));
+      const skipped = uniqueEmails.length - recipients.length;
+      if (skipped > 0) {
+        console.log(`[Newsletter] Skipped ${skipped} undeliverable/test address(es).`);
+      }
     }
 
     console.log(`[Newsletter] Target recipients: ${recipients.length}`);
 
     if (recipients.length === 0) {
-      console.log('[Newsletter] No subscribers found. Exiting.');
+      console.log('[Newsletter] No deliverable subscribers found. Exiting without generating an issue.');
       return;
     }
+
+    // Generate unique, non-repeating content
+    const content = await generateNewsletterContent();
+    console.log(`[Newsletter] Generated Issue #${content.issueNumber}: "${content.subject}"`);
+    console.log(`[Newsletter] Pillar: ${content.pillar}`);
+    console.log(`[Newsletter] Gear: ${content.gear.join(', ') || 'N/A'}`);
 
     if (isDryRun) {
       console.log('[Newsletter] --dry-run active. Skipping actual email dispatch.');
