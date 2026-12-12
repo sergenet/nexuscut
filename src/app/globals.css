@@ -24,6 +24,20 @@ body {
 .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
 .custom-scrollbar::-webkit-scrollbar-thumb { background-color: rgba(255, 255, 255, 0.1); border-radius: 10px; }
 .custom-scrollbar::-webkit-scrollbar-thumb:hover { background-color: rgba(255, 255, 255, 0.2); }
+/* Locked timeline tracks used to paint bg-[url("/stripes.png")]. That file was
+   never added to public/, so every locked track requested a 404 and rendered
+   flat grey. The hatching is the same idea drawn in CSS instead: nothing to
+   ship through the deploy's path list, and nothing that can 404 again. */
+.locked-track-stripes {
+  background-image: repeating-linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.06) 0,
+    rgba(255, 255, 255, 0.06) 6px,
+    transparent 6px,
+    transparent 12px
+  );
+}
+
 @keyframes growthCaptionPop {
   0% { opacity: 1; transform: scale(.86); }
   65% { opacity: 1; transform: scale(1.08); }

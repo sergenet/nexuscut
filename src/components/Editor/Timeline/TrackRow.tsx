@@ -34,7 +34,7 @@ export default function TrackRow({ track }: TrackRowProps) {
   };
 
   return (
-    <div className={`flex h-16 border-b border-neutral-800 transition-colors group ${track.isLocked ? 'bg-[url("/stripes.png")] bg-neutral-900/80' : 'bg-neutral-900/50'}`}>
+    <div className={`flex h-16 border-b border-neutral-800 transition-colors group ${track.isLocked ? 'locked-track-stripes bg-neutral-900/80' : 'bg-neutral-900/50'}`}>
       
       {/* Track Header (Sticky Left) */}
       <div className={`w-12 lg:w-48 flex-shrink-0 bg-neutral-900 border-r border-neutral-800 flex items-center px-2 lg:px-3 justify-center lg:justify-between z-30 sticky left-0 shadow-[4px_0_12px_rgba(0,0,0,0.5)] cursor-default ${track.isLocked ? 'opacity-80' : ''}`}>
