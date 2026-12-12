@@ -291,8 +291,13 @@ req = urllib.request.Request(f"{LIVE_BASE_URL}/", headers={"User-Agent": "Mozill
 with urllib.request.urlopen(req, timeout=15) as r:
     home_html = r.read().decode('utf-8', errors='ignore')
     print("Homepage Status:", r.status)
+    # These two lines are informational: they print what the page contains and
+    # never fail the deploy. They must name text that is on the page today, or
+    # every publish reports a `False` that looks like a broken section. The
+    # section heading was renamed from "Export & System Limits" to "System
+    # Specs & Processing Limits" and this check was never updated.
     print("Homepage has Pricing Grid:", "Simple, Transparent Pricing" in home_html or "$12" in home_html)
-    print("Homepage has System Specs:", "Export & System Limits" in home_html or "Hardware Requirements" in home_html)
+    print("Homepage has System Specs:", "System Specs" in home_html)
 
 req_pricing = urllib.request.Request(f"{LIVE_BASE_URL}/pricing", headers={"User-Agent": "Mozilla/5.0"})
 with urllib.request.urlopen(req_pricing, timeout=15) as r:
