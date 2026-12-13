@@ -2,7 +2,11 @@
 # Is the live site up, and is it serving the commit that was last published?
 #
 # Two questions, because a publish only proves itself at the moment it runs:
-#   1. Uptime: the pages and API endpoints customers depend on still answer.
+#   1. Uptime: the pages and API endpoints customers depend on still answer,
+#      including /api/status -- the backup heartbeat the server writes about
+#      itself. Every backup alert lives in the server's crontab, so if that
+#      crontab dies they all fall silent together; this is the one check that
+#      runs somewhere a crontab edit cannot reach.
 #   2. Drift: the commit the site reports is the last publish that worked.
 #
 # deploy_vps_update.py moves the `live` tag onto a commit once that publish has
@@ -62,6 +66,10 @@ check_endpoint "/" "NexusCut" || true
 check_endpoint "/pricing" "NexusCut" || true
 check_endpoint "/api/export-allowance" 'planTier' || true
 check_endpoint "/api/user/me" 'authenticated' || true
+# "status":"ok" rather than a 200: the endpoint answers 200 even when it is
+# reporting a problem, so that whatever reads it can say what is wrong instead
+# of only that something is.
+check_endpoint "/api/status" '"status":"ok"' || true
 
 # 2. Drift
 # --------

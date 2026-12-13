@@ -111,6 +111,12 @@ that the homepage, `/pricing` and the auth/export endpoints answer with real con
 that the live commit matches the `live` tag. A mismatch means the site fell behind its last
 publish — usually a failed restart.
 
+It also reads [`/api/status`](src/app/api/status/route.ts), which serves the backup heartbeat
+that `error-watch.js` writes every half hour. That is the one check the server cannot make
+about itself: every backup alert lives in the same crontab, so a wiped crontab silences them
+all at once, and a quiet server looks exactly like a stopped one. A stale heartbeat there
+means cron has stopped on the VPS.
+
 CI deliberately knows nothing about the server's crontab. That check needs the crontab and
 the backup copies, both of which live on the VPS, and a GitHub-side version would have to
 hold the root password to see either. It runs on the server instead, inside

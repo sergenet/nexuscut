@@ -21,6 +21,11 @@
  * credential at all. A CI version would have had to hold the root password in
  * GitHub to see either of them.
  *
+ * What it saw is also published read-only at /api/status, because this script
+ * is itself the thing that would stop first: a wiped crontab silences every
+ * alert on the machine at once. The daily live-version check on GitHub reads
+ * that endpoint and fails on a stale heartbeat.
+ *
  * Delivery is capped at one note every six hours. Anything found while the cap
  * is in force is held and included in the next note, so nothing is lost and a
  * failing endpoint cannot mail the owner fifty times.
@@ -85,6 +90,11 @@ const MAX_MESSAGES = 5;
 // working backup: the snapshot above it is written to the VPS, which is the one
 // place a disaster is guaranteed to take with it.
 const BACKUP_LOG = flag('--backup-log', process.env.NC_BACKUP_LOG || '/var/www/nexuscut/scripts/db-backup.log');
+// Served by /api/status; the only thing here that leaves the machine.
+const STATUS_PATH = flag(
+  '--status',
+  process.env.NC_STATUS_PATH || '/var/www/nexuscut/scripts/error-watch-status.json'
+);
 // The job runs at 03:20 and this script every half hour, so a healthy log is
 // hours old. A full day means the run that should have just finished did not.
 const BACKUP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -252,7 +262,11 @@ async function sendNote(messages) {
 //    there is no process left to notice, and if it runs and dies the complaint
 //    lands in a log nothing reads. Either way the only trace is that the last
 //    successful upload stops getting closer to now.
-function cronProblems() {
+//
+//    Both answers are kept as data as well as prose. The same run writes them to
+//    a status file, which /api/status serves, so something outside this machine
+//    can tell "quiet" from "stopped" -- see writeStatus() below.
+function cronCheck() {
   let lines;
   try {
     if (CRONTAB_FILE) {
@@ -265,10 +279,14 @@ function cronProblems() {
     // An unreadable crontab is itself the finding: it is certainly not proof
     // that the jobs are scheduled.
     const why = String((err && (err.stderr || err.message)) || 'unknown error').trim().slice(0, 120);
-    return [`${BACKUP_PREFIX} could not read the crontab (${why}), so neither job can be confirmed`];
+    return {
+      ok: false,
+      missing: null,
+      problems: [`${BACKUP_PREFIX} could not read the crontab (${why}), so neither job can be confirmed`],
+    };
   }
 
-  const problems = [];
+  const missing = [];
   for (const spec of CRONTAB_EXPECTED) {
     const scheduled = lines.some((line) => {
       const trimmed = line.trim();
@@ -278,16 +296,25 @@ function cronProblems() {
       if (fields.slice(0, 5).join(' ') !== spec.schedule) return false;
       return fields.slice(5).join(' ').includes(spec.command);
     });
-    if (!scheduled) {
-      problems.push(`${BACKUP_PREFIX} the ${spec.what} is not scheduled at '${spec.schedule}'`);
-    }
+    if (!scheduled) missing.push({ what: spec.what, schedule: spec.schedule });
   }
-  return problems;
+
+  return {
+    ok: missing.length === 0,
+    missing,
+    problems: missing.map(
+      (item) => `${BACKUP_PREFIX} the ${item.what} is not scheduled at '${item.schedule}'`
+    ),
+  };
 }
 
-function backupProblem() {
+function backupCheck() {
   if (!fs.existsSync(BACKUP_LOG)) {
-    return `${BACKUP_PREFIX} ${BACKUP_LOG} does not exist, so there is no evidence the nightly job runs`;
+    return {
+      lastSuccess: null,
+      fresh: false,
+      problems: [`${BACKUP_PREFIX} ${BACKUP_LOG} does not exist, so there is no evidence the nightly job runs`],
+    };
   }
 
   // The tail, not the whole file: this log is appended to, and a job that fails
@@ -312,17 +339,61 @@ function backupProblem() {
   }
 
   if (lastSuccess === null) {
-    return `${BACKUP_PREFIX} no successful upload in ${BACKUP_LOG}`;
+    return {
+      lastSuccess: null,
+      fresh: false,
+      problems: [`${BACKUP_PREFIX} no successful upload in ${BACKUP_LOG}`],
+    };
   }
 
   const age = Date.now() - lastSuccess;
-  if (age <= BACKUP_MAX_AGE_MS) return null;
+  if (age <= BACKUP_MAX_AGE_MS) return { lastSuccess, fresh: true, problems: [] };
 
   // The timestamp of the last success is part of the message because it stays
   // put while the backup is stuck: the pending list does not fill with a new
   // near-duplicate every half hour, and the string disappears by itself once a
   // run succeeds.
-  return `${BACKUP_PREFIX} the last successful upload was ${new Date(lastSuccess).toISOString()}, over 24 hours ago`;
+  return {
+    lastSuccess,
+    fresh: false,
+    problems: [
+      `${BACKUP_PREFIX} the last successful upload was ${new Date(lastSuccess).toISOString()}, over 24 hours ago`,
+    ],
+  };
+}
+
+// The half-hourly run is also the heartbeat, and it is the only one: if the
+// crontab is wiped or cron dies, every alert on this machine goes quiet at the
+// same moment, including the ones that would have shouted. A quiet box and a
+// dead box look identical from outside, so each run stamps a file with what it
+// saw, /api/status serves it, and the daily live-version check fails when the
+// stamp is old. That check runs on GitHub, which no crontab edit can reach.
+function writeStatus({ cron, backup, problems }) {
+  if (DRY_RUN) return;
+
+  const payload = {
+    writtenAt: new Date().toISOString(),
+    status: problems.length === 0 ? 'ok' : 'problem',
+    cron: {
+      ok: cron.ok,
+      missing: cron.missing === null ? null : cron.missing.map((item) => item.what),
+    },
+    backup: {
+      lastUploadAt: backup.lastSuccess ? new Date(backup.lastSuccess).toISOString() : null,
+      fresh: backup.fresh,
+      log: BACKUP_LOG,
+    },
+    problems: problems.map((message) => message.replace(`${BACKUP_PREFIX} `, '')),
+  };
+
+  try {
+    // 0644 and owned by root: the site process reads it through /api/status,
+    // which may not run as the same user. It contains no secrets -- times, a
+    // boolean, and the names of jobs that are missing.
+    fs.writeFileSync(STATUS_PATH, JSON.stringify(payload, null, 2) + '\n', { mode: 0o644 });
+  } catch (err) {
+    log(`could not write the status file ${STATUS_PATH}: ${err.message}`);
+  }
 }
 
 // 6. Main.
@@ -341,10 +412,14 @@ async function main() {
     if (!pending.includes(message)) pending.push(message);
   }
 
-  const backupFindings = cronProblems();
-  const stale = backupProblem();
-  if (stale) backupFindings.push(stale);
+  const cron = cronCheck();
+  const backup = backupCheck();
+  const backupFindings = [...cron.problems, ...backup.problems];
   pending.push(...backupFindings);
+
+  // Written before anything is sent: the heartbeat matters most on the runs
+  // where sending fails.
+  writeStatus({ cron, backup, problems: backupFindings });
 
   log(
     `new lines=${lines.length} real errors found=${found.length} ` +
