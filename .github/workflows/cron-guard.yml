@@ -1,0 +1,59 @@
+name: Cron guard
+
+# Two questions, once a day: are the backup jobs still in the server's crontab,
+# and is the newest copy of the database recent?
+#
+# Nothing else checks either. Publishing proves the code; the live-version check
+# proves the site answers; the error watch emails when the software complains.
+# All of those stay green if the crontab entry is deleted, lost in a server
+# rebuild, or commented out during a maintenance window and never restored. The
+# site would serve normally for months while the newest database copy aged, and
+# the discovery would come during a restore.
+#
+# The second question exists because the first is not enough: an entry pointing
+# at a broken script stays perfectly scheduled and produces nothing. The age of
+# the newest copy is the only evidence that the job both ran and finished.
+#
+# This is a separate workflow from ci.yml on purpose: that job is meant to run
+# untrusted code from pull requests and holds no production credential, which is
+# why its comments say no real secret is ever present there. This one logs in to
+# the VPS, so it runs on a schedule and on demand only -- never on
+# pull_request, where a fork could reach a secret.
+#
+# The failure is the signal: a failed scheduled workflow emails the repo owner,
+# the same way any other scheduled failure does.
+on:
+  schedule:
+    # Daily, 06:40 UTC -- after the live-version check at 06:17, and well clear
+    # of the 03:20 backup itself.
+    - cron: '40 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cron-guard
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # ssh has no way to accept a password non-interactively on its own.
+      - name: Install sshpass
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass
+
+      # Exported as VPS_PASSWORD, which the script turns into SSHPASS for one
+      # ssh invocation. If the secret has not been created yet, the script says
+      # so and fails: a guard that cannot see the crontab must not report it as
+      # healthy.
+      - name: Check the backup jobs are scheduled and the copies are recent
+        env:
+          VPS_PASSWORD: ${{ secrets.VPS_PASSWORD }}
+        run: bash scripts/check-cron.sh

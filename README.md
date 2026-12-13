@@ -111,6 +111,18 @@ that the homepage, `/pricing` and the auth/export endpoints answer with real con
 that the live commit matches the `live` tag. A mismatch means the site fell behind its last
 publish — usually a failed restart.
 
+[`.github/workflows/cron-guard.yml`](.github/workflows/cron-guard.yml) checks the opposite
+direction once a day via [`scripts/check-cron.sh`](scripts/check-cron.sh): that the backup
+jobs are still *scheduled* on the server, and that the newest copy of the database is not
+older than 26 hours. Every other check stays green if a crontab line is deleted or lost in a
+rebuild — the site serves fine while its newest database copy ages — so this reads the
+crontab over SSH and fails if the nightly backup or the quarterly drill has gone missing or
+had its schedule changed. The age check covers the case scheduling cannot: an entry that is
+still there but whose job dies on every run, leaving nothing behind and no error anywhere.
+It needs a repository secret `VPS_PASSWORD`, and it fails rather than passing when that
+secret is absent. It deliberately does **not** run on `pull_request`: it holds a server
+credential, so a fork must never reach it.
+
 ## Operational scripts
 
 These run from root's crontab on the VPS, not from CI:
