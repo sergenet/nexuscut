@@ -13,8 +13,13 @@
  * It also watches the one job that fails without saying anything. The nightly
  * database backup at 03:20 breaks nothing when it stops: the site is fine, no
  * error appears, and the newest copy simply stops moving forward. So every run
- * also reads the backup's own log and treats a missing recent upload as a
- * problem worth a note.
+ * reads the backup's own log and treats a missing recent upload as a problem,
+ * and it reads the crontab to confirm both backup jobs are still scheduled.
+ *
+ * That last check lives here, on the server, rather than in CI: it needs the
+ * crontab and the copies, which are both local to this machine, and it needs no
+ * credential at all. A CI version would have had to hold the root password in
+ * GitHub to see either of them.
  *
  * Delivery is capped at one note every six hours. Anything found while the cap
  * is in force is held and included in the next note, so nothing is lost and a
@@ -25,9 +30,11 @@
  *   node scripts/error-watch.js --dry-run     print it, change and send nothing
  *   node scripts/error-watch.js --log /tmp/x.log --state /tmp/s.json
  *   node scripts/error-watch.js --backup-log /tmp/db.log --dry-run
+ *   node scripts/error-watch.js --crontab /tmp/saved-crontab --dry-run
  */
 
 const fs = require('fs');
+const { execFileSync } = require('child_process');
 const os = require('os');
 const path = require('path');
 const nodemailer = require('nodemailer');
@@ -81,8 +88,19 @@ const BACKUP_LOG = flag('--backup-log', process.env.NC_BACKUP_LOG || '/var/www/n
 // The job runs at 03:20 and this script every half hour, so a healthy log is
 // hours old. A full day means the run that should have just finished did not.
 const BACKUP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const BACKUP_PREFIX = 'Nightly database backup';
+// Every backup finding starts with this, which is how a recovered one is cleared
+// from `pending` instead of being repeated in the next note.
+const BACKUP_PREFIX = 'Backup:';
 const BACKUP_SUCCESS = /\[DBBackup\] (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) uploaded /;
+// A crontab entry is the one dependency that fails with no trace at all: if the
+// line is gone, nothing runs, so nothing complains. The schedule is part of the
+// match because a line edited to "0 4 30 2 *" is still installed and still
+// never fires. --crontab reads a saved copy instead, for testing.
+const CRONTAB_FILE = flag('--crontab', null);
+const CRONTAB_EXPECTED = [
+  { schedule: '20 3 * * *', command: 'scripts/db-backup.py', what: 'nightly database backup' },
+  { schedule: '50 3 1 1,4,7,10 *', command: 'scripts/db-backup.py --drill', what: 'quarterly restore drill' },
+];
 
 // 2. Noise. These come from bots probing endpoints that do not exist for them,
 //    from a browser holding a bundle from before the last publish, and from
@@ -234,9 +252,42 @@ async function sendNote(messages) {
 //    there is no process left to notice, and if it runs and dies the complaint
 //    lands in a log nothing reads. Either way the only trace is that the last
 //    successful upload stops getting closer to now.
+function cronProblems() {
+  let lines;
+  try {
+    if (CRONTAB_FILE) {
+      if (!fs.existsSync(CRONTAB_FILE)) throw new Error(`no such file: ${CRONTAB_FILE}`);
+      lines = fs.readFileSync(CRONTAB_FILE, 'utf-8').split('\n');
+    } else {
+      lines = execFileSync('crontab', ['-l'], { encoding: 'utf-8' }).split('\n');
+    }
+  } catch (err) {
+    // An unreadable crontab is itself the finding: it is certainly not proof
+    // that the jobs are scheduled.
+    const why = String((err && (err.stderr || err.message)) || 'unknown error').trim().slice(0, 120);
+    return [`${BACKUP_PREFIX} could not read the crontab (${why}), so neither job can be confirmed`];
+  }
+
+  const problems = [];
+  for (const spec of CRONTAB_EXPECTED) {
+    const scheduled = lines.some((line) => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) return false;
+      const fields = trimmed.split(/\s+/);
+      if (fields.length < 6) return false;
+      if (fields.slice(0, 5).join(' ') !== spec.schedule) return false;
+      return fields.slice(5).join(' ').includes(spec.command);
+    });
+    if (!scheduled) {
+      problems.push(`${BACKUP_PREFIX} the ${spec.what} is not scheduled at '${spec.schedule}'`);
+    }
+  }
+  return problems;
+}
+
 function backupProblem() {
   if (!fs.existsSync(BACKUP_LOG)) {
-    return `${BACKUP_PREFIX} has written nothing to ${BACKUP_LOG}, so there is no evidence it has ever run`;
+    return `${BACKUP_PREFIX} ${BACKUP_LOG} does not exist, so there is no evidence the nightly job runs`;
   }
 
   // The tail, not the whole file: this log is appended to, and a job that fails
@@ -261,7 +312,7 @@ function backupProblem() {
   }
 
   if (lastSuccess === null) {
-    return `${BACKUP_PREFIX} has no successful upload in ${BACKUP_LOG}`;
+    return `${BACKUP_PREFIX} no successful upload in ${BACKUP_LOG}`;
   }
 
   const age = Date.now() - lastSuccess;
@@ -271,7 +322,7 @@ function backupProblem() {
   // put while the backup is stuck: the pending list does not fill with a new
   // near-duplicate every half hour, and the string disappears by itself once a
   // run succeeds.
-  return `${BACKUP_PREFIX} last succeeded at ${new Date(lastSuccess).toISOString()}, more than 24 hours ago`;
+  return `${BACKUP_PREFIX} the last successful upload was ${new Date(lastSuccess).toISOString()}, over 24 hours ago`;
 }
 
 // 6. Main.
@@ -290,10 +341,15 @@ async function main() {
     if (!pending.includes(message)) pending.push(message);
   }
 
-  const backup = backupProblem();
-  if (backup) pending.push(backup);
+  const backupFindings = cronProblems();
+  const stale = backupProblem();
+  if (stale) backupFindings.push(stale);
+  pending.push(...backupFindings);
 
-  log(`new lines=${lines.length} real errors found=${found.length} backup=${backup ? 'stale' : 'ok'} pending=${pending.length}`);
+  log(
+    `new lines=${lines.length} real errors found=${found.length} ` +
+      `backup=${backupFindings.length ? backupFindings.length + ' problem(s)' : 'ok'} pending=${pending.length}`
+  );
 
   if (!DRY_RUN) {
     state.offset = size;

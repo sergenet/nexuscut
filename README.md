@@ -1,4 +1,4 @@
-[![CI](https://github.com/sergenet/nexuscut/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sergenet/nexuscut/actions/workflows/ci.yml) [![Cron guard](https://github.com/sergenet/nexuscut/actions/workflows/cron-guard.yml/badge.svg?branch=main)](https://github.com/sergenet/nexuscut/actions/workflows/cron-guard.yml)
+[![CI](https://github.com/sergenet/nexuscut/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sergenet/nexuscut/actions/workflows/ci.yml)
 
 # NexusCut
 
@@ -111,17 +111,10 @@ that the homepage, `/pricing` and the auth/export endpoints answer with real con
 that the live commit matches the `live` tag. A mismatch means the site fell behind its last
 publish — usually a failed restart.
 
-[`.github/workflows/cron-guard.yml`](.github/workflows/cron-guard.yml) checks the opposite
-direction once a day via [`scripts/check-cron.sh`](scripts/check-cron.sh): that the backup
-jobs are still *scheduled* on the server, and that the newest copy of the database is not
-older than 26 hours. Every other check stays green if a crontab line is deleted or lost in a
-rebuild — the site serves fine while its newest database copy ages — so this reads the
-crontab over SSH and fails if the nightly backup or the quarterly drill has gone missing or
-had its schedule changed. The age check covers the case scheduling cannot: an entry that is
-still there but whose job dies on every run, leaving nothing behind and no error anywhere.
-It needs a repository secret `VPS_PASSWORD`, and it fails rather than passing when that
-secret is absent. It deliberately does **not** run on `pull_request`: it holds a server
-credential, so a fork must never reach it.
+CI deliberately knows nothing about the server's crontab. That check needs the crontab and
+the backup copies, both of which live on the VPS, and a GitHub-side version would have to
+hold the root password to see either. It runs on the server instead, inside
+[`scripts/error-watch.js`](scripts/error-watch.js) — see *Operational scripts* below.
 
 ## Operational scripts
 
@@ -131,7 +124,7 @@ These run from root's crontab on the VPS, not from CI:
 |---|---|---|
 | `scripts/db-backup.py` | Nightly | Consistent SQLite snapshot, compressed and uploaded off-server; prunes old copies; `--verify` re-downloads and checks row counts |
 | `scripts/db-backup.py --drill` | 1st of Jan / Apr / Jul / Oct, 03:50 UTC | Opens **every** retained copy, integrity-checks each, and emails the result; exits non-zero if any will not restore |
-| `scripts/error-watch.js` | Every 30 min | Emails new server errors, filtered of bot noise, capped at one note per 6 hours; also alerts when the nightly backup has not uploaded a copy in 24 hours |
+| `scripts/error-watch.js` | Every 30 min | Emails new server errors, filtered of bot noise, capped at one note per 6 hours; also alerts when either backup job is missing from the crontab, or when the nightly upload is more than 24 hours old |
 | `scripts/weekly-live-report.js` | Mondays 07:00 UTC | Plain-language note on the live site, including whether the watcher itself ran |
 | `scripts/supabase-keepalive.sh` | Every 6 hours | Real query against the mobile database so the free tier does not pause |
 | `scripts/newsletter.js` | Paused | Weekly creator newsletter; its Friday cron entry is commented out until there are deliverable subscribers |
