@@ -1,4 +1,4 @@
-[![CI](https://github.com/sergenet/nexuscut/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sergenet/nexuscut/actions/workflows/ci.yml)
+[![CI](https://github.com/sergenet/nexuscut/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sergenet/nexuscut/actions/workflows/ci.yml) [![Cron guard](https://github.com/sergenet/nexuscut/actions/workflows/cron-guard.yml/badge.svg?branch=main)](https://github.com/sergenet/nexuscut/actions/workflows/cron-guard.yml)
 
 # NexusCut
 
@@ -131,7 +131,7 @@ These run from root's crontab on the VPS, not from CI:
 |---|---|---|
 | `scripts/db-backup.py` | Nightly | Consistent SQLite snapshot, compressed and uploaded off-server; prunes old copies; `--verify` re-downloads and checks row counts |
 | `scripts/db-backup.py --drill` | 1st of Jan / Apr / Jul / Oct, 03:50 UTC | Opens **every** retained copy, integrity-checks each, and emails the result; exits non-zero if any will not restore |
-| `scripts/error-watch.js` | Every 30 min | Emails new server errors, filtered of bot noise, capped at one note per 6 hours |
+| `scripts/error-watch.js` | Every 30 min | Emails new server errors, filtered of bot noise, capped at one note per 6 hours; also alerts when the nightly backup has not uploaded a copy in 24 hours |
 | `scripts/weekly-live-report.js` | Mondays 07:00 UTC | Plain-language note on the live site, including whether the watcher itself ran |
 | `scripts/supabase-keepalive.sh` | Every 6 hours | Real query against the mobile database so the free tier does not pause |
 | `scripts/newsletter.js` | Paused | Weekly creator newsletter; its Friday cron entry is commented out until there are deliverable subscribers |

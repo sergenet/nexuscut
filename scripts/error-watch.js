@@ -10,6 +10,12 @@
  * emails the rest — so a real failure reaches the person running the business
  * instead of sitting in a log nobody opens.
  *
+ * It also watches the one job that fails without saying anything. The nightly
+ * database backup at 03:20 breaks nothing when it stops: the site is fine, no
+ * error appears, and the newest copy simply stops moving forward. So every run
+ * also reads the backup's own log and treats a missing recent upload as a
+ * problem worth a note.
+ *
  * Delivery is capped at one note every six hours. Anything found while the cap
  * is in force is held and included in the next note, so nothing is lost and a
  * failing endpoint cannot mail the owner fifty times.
@@ -18,6 +24,7 @@
  *   node scripts/error-watch.js               look, email anything real
  *   node scripts/error-watch.js --dry-run     print it, change and send nothing
  *   node scripts/error-watch.js --log /tmp/x.log --state /tmp/s.json
+ *   node scripts/error-watch.js --backup-log /tmp/db.log --dry-run
  */
 
 const fs = require('fs');
@@ -66,6 +73,16 @@ const RECIPIENT = flag('--to', process.env.WEEKLY_REPORT_TO || process.env.ADMIN
 const MIN_GAP_MS = 6 * 60 * 60 * 1000;
 // A single hot loop must not fill the mailbox with one repeated line.
 const MAX_MESSAGES = 5;
+
+// The nightly backup's own log. Only the "uploaded" line is evidence of a
+// working backup: the snapshot above it is written to the VPS, which is the one
+// place a disaster is guaranteed to take with it.
+const BACKUP_LOG = flag('--backup-log', process.env.NC_BACKUP_LOG || '/var/www/nexuscut/scripts/db-backup.log');
+// The job runs at 03:20 and this script every half hour, so a healthy log is
+// hours old. A full day means the run that should have just finished did not.
+const BACKUP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const BACKUP_PREFIX = 'Nightly database backup';
+const BACKUP_SUCCESS = /\[DBBackup\] (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) uploaded /;
 
 // 2. Noise. These come from bots probing endpoints that do not exist for them,
 //    from a browser holding a bundle from before the last publish, and from
@@ -161,17 +178,20 @@ async function sendNote(messages) {
   const lines = [];
   lines.push('Hello,');
   lines.push('');
+  // "needs attention" rather than "failed": the list now also carries a backup
+  // that stopped, and nothing about that one has failed -- it simply is not
+  // happening any more.
   lines.push(
     messages.length === 1
-      ? 'Something on the NexusCut server failed since the last time I looked.'
-      : `${messages.length} different things on the NexusCut server failed since the last time I looked.`
+      ? 'One thing on the NexusCut server needs attention.'
+      : `${messages.length} different things on the NexusCut server need attention.`
   );
   lines.push('');
   lines.push('The site may still look fine to visitors; this is the software underneath complaining.');
   lines.push('You do not need to do anything technical with this. Keep it, and if visitors start reporting');
   lines.push('trouble, this is the record of what broke first.');
   lines.push('');
-  lines.push('What failed:');
+  lines.push('What needs attention:');
   for (const m of shown) lines.push(`  * ${m}`);
   if (messages.length > shown.length) {
     lines.push(`  ...and ${messages.length - shown.length} more of the same kind.`);
@@ -210,7 +230,51 @@ async function sendNote(messages) {
   log(`sent "${subject}" to ${String(RECIPIENT).replace(/(.).*(@.*)/, '$1***$2')}`);
 }
 
-// 5. Main.
+// 5. The backup job cannot report its own silence. If it stops being scheduled
+//    there is no process left to notice, and if it runs and dies the complaint
+//    lands in a log nothing reads. Either way the only trace is that the last
+//    successful upload stops getting closer to now.
+function backupProblem() {
+  if (!fs.existsSync(BACKUP_LOG)) {
+    return `${BACKUP_PREFIX} has written nothing to ${BACKUP_LOG}, so there is no evidence it has ever run`;
+  }
+
+  // The tail, not the whole file: this log is appended to, and a job that fails
+  // noisily would otherwise grow into the same problem the error log had.
+  const MAX_BYTES = 256 * 1024;
+  const size = fs.statSync(BACKUP_LOG).size;
+  const start = Math.max(0, size - MAX_BYTES);
+  const buffer = Buffer.alloc(size - start);
+  const fd = fs.openSync(BACKUP_LOG, 'r');
+  try {
+    fs.readSync(fd, buffer, 0, buffer.length, start);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  let lastSuccess = null;
+  for (const line of buffer.toString('utf-8').split('\n')) {
+    const match = BACKUP_SUCCESS.exec(line);
+    if (!match) continue;
+    const at = Date.parse(match[1]);
+    if (!Number.isNaN(at) && (lastSuccess === null || at > lastSuccess)) lastSuccess = at;
+  }
+
+  if (lastSuccess === null) {
+    return `${BACKUP_PREFIX} has no successful upload in ${BACKUP_LOG}`;
+  }
+
+  const age = Date.now() - lastSuccess;
+  if (age <= BACKUP_MAX_AGE_MS) return null;
+
+  // The timestamp of the last success is part of the message because it stays
+  // put while the backup is stuck: the pending list does not fill with a new
+  // near-duplicate every half hour, and the string disappears by itself once a
+  // run succeeds.
+  return `${BACKUP_PREFIX} last succeeded at ${new Date(lastSuccess).toISOString()}, more than 24 hours ago`;
+}
+
+// 6. Main.
 async function main() {
   const state = readState();
   state.lastRunAt = new Date().toISOString();
@@ -219,12 +283,17 @@ async function main() {
   const { lines, size } = readNewLines(state);
   const found = extractProblems(lines);
 
-  const pending = [...state.pending];
+  // Backup warnings are recomputed on every run instead of being carried in
+  // `pending`, so a note can never keep claiming a failure that has recovered.
+  const pending = state.pending.filter((message) => !message.startsWith(BACKUP_PREFIX));
   for (const message of found) {
     if (!pending.includes(message)) pending.push(message);
   }
 
-  log(`new lines=${lines.length} real errors found=${found.length} pending=${pending.length}`);
+  const backup = backupProblem();
+  if (backup) pending.push(backup);
+
+  log(`new lines=${lines.length} real errors found=${found.length} backup=${backup ? 'stale' : 'ok'} pending=${pending.length}`);
 
   if (!DRY_RUN) {
     state.offset = size;
