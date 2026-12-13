@@ -118,6 +118,7 @@ These run from root's crontab on the VPS, not from CI:
 | Script | Schedule | Does |
 |---|---|---|
 | `scripts/db-backup.py` | Nightly | Consistent SQLite snapshot, compressed and uploaded off-server; prunes old copies; `--verify` re-downloads and checks row counts |
+| `scripts/db-backup.py --drill` | 1st of Jan / Apr / Jul / Oct, 03:50 UTC | Opens **every** retained copy, integrity-checks each, and emails the result; exits non-zero if any will not restore |
 | `scripts/error-watch.js` | Every 30 min | Emails new server errors, filtered of bot noise, capped at one note per 6 hours |
 | `scripts/weekly-live-report.js` | Mondays 07:00 UTC | Plain-language note on the live site, including whether the watcher itself ran |
 | `scripts/supabase-keepalive.sh` | Every 6 hours | Real query against the mobile database so the free tier does not pause |
@@ -183,6 +184,12 @@ with the Stripe dashboard** for that window; a subscription paid after the snaps
 Stripe but not in the restored database. And if the VPS itself is the casualty, take the
 copies from the FTP host instead — `/root/nexuscut-db-backups` went with the machine, and the
 three login values in `/root/.nexuscut-backup.env` are all any FTPS client needs.
+
+You should not be learning this for the first time during an outage. `--drill` opens every
+retained copy quarterly and emails the result, because the copy that ends up mattering is the
+one nobody opened: a truncated upload passes a size check and only fails when it is read.
+`--verify` covers last night; the drill covers the whole archive set, including copies from
+weeks ago that a restore might have to fall back to.
 
 ## Testing
 
