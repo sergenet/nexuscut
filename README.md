@@ -117,6 +117,22 @@ about itself: every backup alert lives in the same crontab, so a wiped crontab s
 all at once, and a quiet server looks exactly like a stopped one. A stale heartbeat there
 means cron has stopped on the VPS.
 
+That GitHub check is not enough on its own, because GitHub disables scheduled workflows
+after 60 days without repository activity — a quiet repository would stop watching. An
+external monitor removes both dependencies. Configure it as a **keyword** monitor against
+`https://nexuscut.io/api/status`:
+
+| Setting | Value |
+|---|---|
+| Type | Keyword ("exists") |
+| Keyword | `"status":"ok"` |
+| Interval | 5 minutes |
+| Alert | the owner's email |
+
+A keyword check rather than a plain 200, for the same reason the endpoint answers 200 while
+reporting a problem: the status code says the site is up, and the keyword says the backups
+are.
+
 CI deliberately knows nothing about the server's crontab. That check needs the crontab and
 the backup copies, both of which live on the VPS, and a GitHub-side version would have to
 hold the root password to see either. It runs on the server instead, inside
