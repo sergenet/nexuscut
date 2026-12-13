@@ -33,6 +33,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Nothing else in this job looks at scripts/. Those files run from root's
+      # crontab on the VPS, where a syntax error does not fail a build: it makes
+      # a scheduled job die quietly, and the first sign is a nightly backup that
+      # stopped happening weeks ago. db-backup.py carries the nightly snapshot
+      # and the quarterly restore drill, so a typo there is discovered at the
+      # worst possible moment. This parses each file without importing it --
+      # imports need the VPS's packages, syntax does not -- and it runs before
+      # the install so a broken script fails in seconds rather than after a
+      # four-minute build.
+      - name: Syntax-check the operational scripts
+        run: python3 -m py_compile scripts/*.py
+
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
