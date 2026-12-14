@@ -133,6 +133,28 @@ A keyword check rather than a plain 200, for the same reason the endpoint answer
 reporting a problem: the status code says the site is up, and the keyword says the backups
 are.
 
+[`scripts/create-uptimerobot-monitor.py`](scripts/create-uptimerobot-monitor.py) creates that
+monitor from `UPTIMEROBOT_API_KEY` in `.env` (a main API key: Integrations & API → API). It is
+idempotent — an existing monitor for the URL is reported, not duplicated — and it waits for the
+first check, so "created" is never mistaken for "answering":
+
+```bash
+python3 scripts/create-uptimerobot-monitor.py            # create, then confirm it reports up
+python3 scripts/create-uptimerobot-monitor.py --status   # report the current state
+```
+
+A monitor can only see the site, though; it cannot see whether the watcher still runs, because
+the watcher is the thing that writes `/api/status`. So `error-watch.js` also pings a
+Healthchecks.io check on every run, when one is configured:
+
+| Variable | Where | Value |
+|---|---|---|
+| `HEALTHCHECKS_PING_URL` | `/var/www/nexuscut/.env` and locally | the check's ping URL, e.g. `https://hc-ping.com/<uuid>` |
+
+Unset means off and the run carries on normally. The alarm is the *absence* of a ping: if cron
+dies, nothing calls the URL, and Healthchecks alerts on the gap — an alert no wiped crontab can
+silence, and one that does not depend on GitHub's schedule.
+
 CI deliberately knows nothing about the server's crontab. That check needs the crontab and
 the backup copies, both of which live on the VPS, and a GitHub-side version would have to
 hold the root password to see either. It runs on the server instead, inside

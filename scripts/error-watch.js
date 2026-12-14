@@ -39,6 +39,8 @@
  */
 
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
 const { execFileSync } = require('child_process');
 const os = require('os');
 const path = require('path');
@@ -98,6 +100,14 @@ const STATUS_PATH = flag(
 // The job runs at 03:20 and this script every half hour, so a healthy log is
 // hours old. A full day means the run that should have just finished did not.
 const BACKUP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// Healthchecks.io heartbeat. The status file and the GitHub check both prove a
+// run happened, but neither can report the run *not* happening: if cron dies,
+// the file simply stops moving and only a reader outside this machine notices.
+// A ping per run turns that silence into the alarm -- the check expects one per
+// period and shouts when none arrives. Optional: unset means off, never a
+// failure, so a half-configured install still does its real job.
+const HEARTBEAT_URL = process.env.HEALTHCHECKS_PING_URL || null;
+const HEARTBEAT_TIMEOUT_MS = 10 * 1000;
 // Every backup finding starts with this, which is how a recovered one is cleared
 // from `pending` instead of being repeated in the next note.
 const BACKUP_PREFIX = 'Backup:';
@@ -396,6 +406,48 @@ function writeStatus({ cron, backup, problems }) {
   }
 }
 
+// 5b. The heartbeat.
+//
+// Fire-and-forget on purpose: this must never stop the run that does the
+// alerting, and a heartbeat that failed noisily would be a second thing to
+// debug during an outage. Anything wrong is logged and swallowed.
+function pingHeartbeat() {
+  if (!HEARTBEAT_URL) {
+    log('heartbeat not configured (HEALTHCHECKS_PING_URL unset)');
+    return Promise.resolve();
+  }
+  if (DRY_RUN) {
+    log('heartbeat skipped (dry run)');
+    return Promise.resolve();
+  }
+
+  let target;
+  try {
+    target = new URL(HEARTBEAT_URL);
+  } catch {
+    log('heartbeat skipped: HEALTHCHECKS_PING_URL is not a valid URL');
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    const client = target.protocol === 'http:' ? http : https;
+    const req = client.get(target, { timeout: HEARTBEAT_TIMEOUT_MS }, (res) => {
+      // The body is irrelevant; draining it just lets the socket close.
+      res.resume();
+      log(`heartbeat pinged (HTTP ${res.statusCode})`);
+      if (res.statusCode < 200 || res.statusCode >= 400) {
+        log(`heartbeat returned HTTP ${res.statusCode}; the check may not have registered`);
+      }
+      resolve();
+    });
+    req.on('timeout', () => req.destroy(new Error(`no response in ${HEARTBEAT_TIMEOUT_MS}ms`)));
+    req.on('error', (err) => {
+      log(`heartbeat ping failed: ${err.message}`);
+      resolve();
+    });
+  });
+}
+
 // 6. Main.
 async function main() {
   const state = readState();
@@ -420,6 +472,10 @@ async function main() {
   // Written before anything is sent: the heartbeat matters most on the runs
   // where sending fails.
   writeStatus({ cron, backup, problems: backupFindings });
+
+  // After the status file, so a slow heartbeat cannot delay the one thing that
+  // GitHub reads, and awaited so the process does not exit mid-ping.
+  await pingHeartbeat();
 
   log(
     `new lines=${lines.length} real errors found=${found.length} ` +
