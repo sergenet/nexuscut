@@ -119,34 +119,8 @@ all at once, and a quiet server looks exactly like a stopped one. A stale heartb
 means cron has stopped on the VPS.
 
 That GitHub check is not enough on its own, because GitHub disables scheduled workflows
-after 60 days without repository activity — a quiet repository would stop watching. An
-external monitor removes both dependencies. Configure it as a **keyword** monitor against
-`https://nexuscut.io/api/status`:
-
-| Setting | Value |
-|---|---|
-| Type | Keyword ("exists") |
-| Keyword | `"status":"ok"` |
-| Interval | 5 minutes |
-| Alert | the owner's email |
-
-A keyword check rather than a plain 200, for the same reason the endpoint answers 200 while
-reporting a problem: the status code says the site is up, and the keyword says the backups
-are.
-
-[`scripts/create-uptimerobot-monitor.py`](scripts/create-uptimerobot-monitor.py) creates that
-monitor from `UPTIMEROBOT_API_KEY` in `.env` (a main API key: Integrations & API → API). It is
-idempotent — an existing monitor for the URL is reported, not duplicated — and it waits for the
-first check, so "created" is never mistaken for "answering":
-
-```bash
-python3 scripts/create-uptimerobot-monitor.py            # create, then confirm it reports up
-python3 scripts/create-uptimerobot-monitor.py --status   # report the current state
-```
-
-A monitor can only see the site, though; it cannot see whether the watcher still runs, because
-the watcher is the thing that writes `/api/status`. So `error-watch.js` also pings a
-Healthchecks.io check on every run, when one is configured:
+after 60 days without repository activity — a quiet repository would stop watching. So
+`error-watch.js` also pings a Healthchecks.io check on every run, when one is configured:
 
 | Variable | Where | Value |
 |---|---|---|
