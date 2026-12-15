@@ -13,6 +13,15 @@ name: Live version
 # only after a publish has been confirmed live -- so a mismatch is real drift
 # rather than "code pushed but not published yet", which stays quiet.
 #
+# The after-publish run triggers on the `live` tag, not on pushes to main. The
+# uptime probes come from this checkout, so a commit that adds an endpoint makes
+# the check look for it on the site before that commit has been built -- which
+# is exactly what happened on 13 December 2026: the /api/status probe returned
+# 404 while the new build was still compiling and emailed a failure a minute
+# before the route went live. The tag is moved only after the publish is
+# confirmed, so checking on it runs at the one moment the site is expected to
+# match, with no race against the build.
+#
 # A failed run emails the repo owner the way any failed scheduled workflow does,
 # which is the flag. No secrets are used: the check only reads public endpoints.
 on:
@@ -22,7 +31,8 @@ on:
     - cron: '17 6 * * *'
   workflow_dispatch:
   push:
-    branches: [main]
+    tags:
+      - live
 
 permissions:
   contents: read

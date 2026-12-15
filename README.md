@@ -106,7 +106,8 @@ wholesale — anything a page references has to be added to `DEPLOYED_STATIC_ASS
 will work locally and 404 live.
 
 [`.github/workflows/live-version.yml`](.github/workflows/live-version.yml) checks the site
-daily and on each push via [`scripts/check-live-version.sh`](scripts/check-live-version.sh):
+daily and right after each publish — when the `live` tag moves — via
+[`scripts/check-live-version.sh`](scripts/check-live-version.sh):
 that the homepage, `/pricing` and the auth/export endpoints answer with real content, and
 that the live commit matches the `live` tag. A mismatch means the site fell behind its last
 publish — usually a failed restart.
