@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "node server.js",
     "lint": "eslint",
+    "test": "node --test scripts/tests/error-watch-heartbeat.test.js",
     "migrate:creator-tier": "node scripts/migrate-creator-tier.js",
     "postinstall": "prisma generate && prisma db push"
   },

@@ -87,7 +87,7 @@ pages and tools must be added there**, or they will not be indexed (see [`AGENTS
 ## CI and deployment
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and every
-pull request: `npm ci` → `prisma generate` → `next typegen` → `tsc --noEmit` → `npm run build`.
+pull request: `npm ci` → `npm test` → `prisma generate` → `next typegen` → `tsc --noEmit` → `npm run build`.
 It builds against a throwaway SQLite file and placeholder API keys, so a green run never
 needs a real secret.
 
@@ -154,7 +154,9 @@ Healthchecks.io check on every run, when one is configured:
 
 Unset means off and the run carries on normally. The alarm is the *absence* of a ping: if cron
 dies, nothing calls the URL, and Healthchecks alerts on the gap — an alert no wiped crontab can
-silence, and one that does not depend on GitHub's schedule.
+silence, and one that does not depend on GitHub's schedule. The result of the most recent ping
+(`configured`, `ok`, the HTTP `status`, and `lastAttemptAt`) is also written to the watcher's
+status file and returned as `heartbeat` by `/api/status`.
 
 CI deliberately knows nothing about the server's crontab. That check needs the crontab and
 the backup copies, both of which live on the VPS, and a GitHub-side version would have to

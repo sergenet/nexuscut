@@ -155,9 +155,12 @@ function readState() {
       // run leaves a timestamp behind for something else to check.
       lastRunAt: data.lastRunAt || null,
       runs: Number.isInteger(data.runs) ? data.runs : 0,
+      // Last Healthchecks ping result, carried forward so a run that cannot
+      // ping still shows what happened the last time it tried.
+      heartbeat: data.heartbeat && typeof data.heartbeat === 'object' ? data.heartbeat : null,
     };
   } catch {
-    return { offset: 0, lastAlertAt: null, pending: [], lastRunAt: null, runs: 0 };
+    return { offset: 0, lastAlertAt: null, pending: [], lastRunAt: null, runs: 0, heartbeat: null };
   }
 }
 
@@ -378,8 +381,12 @@ function backupCheck() {
 // dead box look identical from outside, so each run stamps a file with what it
 // saw, /api/status serves it, and the daily live-version check fails when the
 // stamp is old. That check runs on GitHub, which no crontab edit can reach.
-function writeStatus({ cron, backup, problems }) {
+function writeStatus({ cron, backup, problems, heartbeat }) {
   if (DRY_RUN) return;
+
+  const ping = heartbeat && typeof heartbeat === 'object'
+    ? heartbeat
+    : { configured: Boolean(HEARTBEAT_URL), ok: null, status: null, lastAttemptAt: null };
 
   const payload = {
     writtenAt: new Date().toISOString(),
@@ -393,13 +400,20 @@ function writeStatus({ cron, backup, problems }) {
       fresh: backup.fresh,
       log: BACKUP_LOG,
     },
+    heartbeat: {
+      configured: ping.configured === true,
+      ok: ping.ok === true ? true : ping.ok === false ? false : null,
+      status: typeof ping.status === 'number' ? ping.status : null,
+      lastAttemptAt: typeof ping.lastAttemptAt === 'string' ? ping.lastAttemptAt : null,
+    },
     problems: problems.map((message) => message.replace(`${BACKUP_PREFIX} `, '')),
   };
 
   try {
     // 0644 and owned by root: the site process reads it through /api/status,
-    // which may not run as the same user. It contains no secrets -- times, a
-    // boolean, and the names of jobs that are missing.
+    // which may not run as the same user. It contains no secrets -- times,
+    // booleans, the heartbeat's HTTP status code, and the names of jobs that
+    // are missing.
     fs.writeFileSync(STATUS_PATH, JSON.stringify(payload, null, 2) + '\n', { mode: 0o644 });
   } catch (err) {
     log(`could not write the status file ${STATUS_PATH}: ${err.message}`);
@@ -412,13 +426,14 @@ function writeStatus({ cron, backup, problems }) {
 // alerting, and a heartbeat that failed noisily would be a second thing to
 // debug during an outage. Anything wrong is logged and swallowed.
 function pingHeartbeat() {
+  const at = new Date().toISOString();
   if (!HEARTBEAT_URL) {
     log('heartbeat not configured (HEALTHCHECKS_PING_URL unset)');
-    return Promise.resolve();
+    return Promise.resolve({ configured: false, ok: null, status: null, lastAttemptAt: null });
   }
   if (DRY_RUN) {
     log('heartbeat skipped (dry run)');
-    return Promise.resolve();
+    return Promise.resolve(null);
   }
 
   let target;
@@ -426,7 +441,7 @@ function pingHeartbeat() {
     target = new URL(HEARTBEAT_URL);
   } catch {
     log('heartbeat skipped: HEALTHCHECKS_PING_URL is not a valid URL');
-    return Promise.resolve();
+    return Promise.resolve({ configured: true, ok: false, status: null, lastAttemptAt: at });
   }
 
   return new Promise((resolve) => {
@@ -434,16 +449,17 @@ function pingHeartbeat() {
     const req = client.get(target, { timeout: HEARTBEAT_TIMEOUT_MS }, (res) => {
       // The body is irrelevant; draining it just lets the socket close.
       res.resume();
+      const ok = res.statusCode >= 200 && res.statusCode < 400;
       log(`heartbeat pinged (HTTP ${res.statusCode})`);
-      if (res.statusCode < 200 || res.statusCode >= 400) {
+      if (!ok) {
         log(`heartbeat returned HTTP ${res.statusCode}; the check may not have registered`);
       }
-      resolve();
+      resolve({ configured: true, ok, status: res.statusCode, lastAttemptAt: at });
     });
     req.on('timeout', () => req.destroy(new Error(`no response in ${HEARTBEAT_TIMEOUT_MS}ms`)));
     req.on('error', (err) => {
       log(`heartbeat ping failed: ${err.message}`);
-      resolve();
+      resolve({ configured: true, ok: false, status: null, lastAttemptAt: at });
     });
   });
 }
@@ -471,11 +487,17 @@ async function main() {
 
   // Written before anything is sent: the heartbeat matters most on the runs
   // where sending fails.
-  writeStatus({ cron, backup, problems: backupFindings });
+  writeStatus({ cron, backup, problems: backupFindings, heartbeat: state.heartbeat });
 
   // After the status file, so a slow heartbeat cannot delay the one thing that
-  // GitHub reads, and awaited so the process does not exit mid-ping.
-  await pingHeartbeat();
+  // GitHub reads, and awaited so the process does not exit mid-ping. Its result
+  // is written back so /api/status shows whether the latest ping reached
+  // Healthchecks and what HTTP status it returned.
+  const heartbeat = await pingHeartbeat();
+  if (!DRY_RUN && heartbeat) {
+    state.heartbeat = heartbeat;
+    writeStatus({ cron, backup, problems: backupFindings, heartbeat });
+  }
 
   log(
     `new lines=${lines.length} real errors found=${found.length} ` +

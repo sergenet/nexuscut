@@ -15,9 +15,10 @@ import { NextResponse } from 'next/server';
  * server access, and nothing a crontab edit on the VPS can reach. A stale
  * `watcher.ageSeconds` is the signal that the crontab stopped running.
  *
- * Public on purpose, and therefore deliberately dull: timestamps, two booleans,
- * and the names of jobs that are missing. No paths outside this repository, no
- * counts of anything a visitor could not guess, no configuration.
+ * Public on purpose, and therefore deliberately dull: timestamps, booleans, the
+ * HTTP status of the latest external heartbeat ping, and the names of jobs that
+ * are missing. No paths outside this repository, no counts of anything a
+ * visitor could not guess, no configuration.
  */
 export const dynamic = 'force-dynamic';
 
@@ -37,6 +38,7 @@ type Stored = {
   status?: unknown;
   cron?: { ok?: unknown; missing?: unknown };
   backup?: { lastUploadAt?: unknown; fresh?: unknown };
+  heartbeat?: { configured?: unknown; ok?: unknown; status?: unknown; lastAttemptAt?: unknown };
   problems?: unknown;
 };
 
@@ -116,5 +118,12 @@ export async function GET() {
     watcher: { lastRunAt: stored.writtenAt ?? null, ageSeconds: watcherAge, stale: watcherStale },
     backup: { lastUploadAt: stored.backup?.lastUploadAt ?? null, ageSeconds: backupAge, stale: backupStale },
     cron: { ok: cronOk, missing },
+    heartbeat: {
+      configured: stored.heartbeat?.configured === true,
+      ok: stored.heartbeat?.ok === true ? true : stored.heartbeat?.ok === false ? false : null,
+      status: typeof stored.heartbeat?.status === 'number' ? stored.heartbeat.status : null,
+      lastAttemptAt:
+        typeof stored.heartbeat?.lastAttemptAt === 'string' ? stored.heartbeat.lastAttemptAt : null,
+    },
   });
 }
