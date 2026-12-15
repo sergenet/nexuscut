@@ -5,10 +5,11 @@
  *   0 7 * * 1 cd /var/www/nexuscut && /usr/bin/node scripts/weekly-live-report.js >> /var/www/nexuscut/scripts/weekly-live-report.log 2>&1
  *
  * The daily "Live version" workflow is a watchdog: it speaks only when something
- * is wrong. Silence is ambiguous, because a job that quietly stopped running
- * looks exactly like a healthy week. This note resolves that ambiguity once a
- * week: whether the site was fine, on how many days it was actually watched, and
- * what it is serving now.
+ * is wrong. This note is the same: it runs every Monday to check the week, and
+ * only sends an email when there is something to report (the site is down or
+ * drifted, a check failed, the check history could not be read, or the error
+ * watcher stopped). A healthy week writes one line to the log and sends nothing,
+ * so the log still shows that it ran.
  *
  * The wording is deliberately plain. The person reading this runs the business,
  * not the server, so pages are named ("the pricing page"), failures are dated
@@ -251,7 +252,7 @@ function compose({ start, end, runs, probes, version, publish, watch }) {
   lines.push('Hello,');
   lines.push('');
   if (problems.length === 0) {
-    lines.push('Good news: your website was fine this week.');
+    lines.push('Nothing needs your attention this week; no email is sent for a healthy week.');
   } else if (current.length > 0 && earlier.length === 0) {
     lines.push('Your website needs a look right now.');
   } else {
@@ -296,7 +297,7 @@ function compose({ start, end, runs, probes, version, publish, watch }) {
     }
   }
 
-  lines.push('You will get this note every Monday morning. If something breaks between notes, a separate alert reaches you the same day.');
+  lines.push('This note is only sent when something needs your attention. If something breaks on another day, a separate alert reaches you the same day.');
   lines.push('');
   lines.push('-- NexusCut automated site check (no need to reply)');
 
@@ -345,6 +346,11 @@ async function main() {
     console.log(note.body);
     console.log('');
     log('dry run: nothing was sent');
+    return 0;
+  }
+
+  if (note.problems.length === 0) {
+    log('everything is fine this week; no email sent');
     return 0;
   }
 
