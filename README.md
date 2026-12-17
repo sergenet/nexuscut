@@ -132,6 +132,10 @@ silence, and one that does not depend on GitHub's schedule. The result of the mo
 (`configured`, `ok`, the HTTP `status`, and `lastAttemptAt`) is also written to the watcher's
 status file and returned as `heartbeat` by `/api/status`.
 
+The Healthchecks email integrations are set to notify on **down only** — recovery (`UP`)
+emails and the monthly "all checks up" report are disabled. The `_dmarc.nexuscut.io` TXT record
+omits `rua`, so Google does not send aggregate DMARC reports either.
+
 CI deliberately knows nothing about the server's crontab. That check needs the crontab and
 the backup copies, both of which live on the VPS, and a GitHub-side version would have to
 hold the root password to see either. It runs on the server instead, inside
