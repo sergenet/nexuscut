@@ -801,8 +801,7 @@ export default function VideoEditor() {
             download.href = `/api/export/download?id=${encodeURIComponent(jobId)}`;
             download.download = '';
             download.click();
-            setFeedbackType('export');
-            setShowFeedback(true);
+            notify('Your video export is complete!', 'success');
             trackEvent('export_completed', { quality: exportQuality, aspect_ratio: aspectRatio });
             setExportStatus(null);
             setIsExporting(false);
