@@ -9,20 +9,31 @@ interface TrackVideoProps {
   isMuted: boolean;
   frameMode: 'fit' | 'fill';
   onDurationResolved?: (duration: number) => void;
+  onForceReload?: () => void;
 }
 
-export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVideoProps>(({ activeVideo, currentTime, isPlaying, isMuted, frameMode, onDurationResolved }, ref) => {
+export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVideoProps>(({ activeVideo, currentTime, isPlaying, isMuted, frameMode, onDurationResolved, onForceReload }, ref) => {
   const localRef = useRef<HTMLVideoElement>(null);
   const onDurationResolvedRef = useRef(onDurationResolved);
+  const onForceReloadRef = useRef(onForceReload);
   const lastResolvedRef = useRef<string | null>(null);
   const recoveredSrcRef = useRef<string | null>(null);
+  const seekWatchdogRef = useRef<number | null>(null);
 
   useEffect(() => {
     onDurationResolvedRef.current = onDurationResolved;
   }, [onDurationResolved]);
+
+  useEffect(() => {
+    onForceReloadRef.current = onForceReload;
+  }, [onForceReload]);
   
   useEffect(() => {
     return () => {
+      if (seekWatchdogRef.current !== null) {
+        window.clearTimeout(seekWatchdogRef.current);
+        seekWatchdogRef.current = null;
+      }
       if (localRef.current) {
         localRef.current.pause();
       }
@@ -71,10 +82,45 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
   const expectedOffset = Math.max(0, currentTime - (activeVideo.start || 0) + (activeVideo.sourceStart || 0));
   const expectedOffsetRef = useRef(expectedOffset);
   expectedOffsetRef.current = expectedOffset;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
   const lastReloadResetAtRef = useRef(0);
   const expectedVol = isMuted ? 0 : Math.min(1, Math.max(0, activeVideo.volume ?? 1));
   // On iOS Safari HTMLMediaElement.volume is read-only; only .muted actually mutes playback.
   const effectiveMuted = isMuted || expectedVol === 0;
+
+  const armSeekWatchdog = React.useCallback((el: HTMLVideoElement, target: number) => {
+    if (seekWatchdogRef.current !== null) {
+      window.clearTimeout(seekWatchdogRef.current);
+      seekWatchdogRef.current = null;
+    }
+    seekWatchdogRef.current = window.setTimeout(() => {
+      seekWatchdogRef.current = null;
+      if (localRef.current !== el) return;
+      const latestTarget = expectedOffsetRef.current;
+      // Only recover if the seek target hasn't moved on AND the video is still stuck far away
+      if (Math.abs(latestTarget - target) > 0.35 && !isPlayingRef.current) return;
+      const drift = Math.abs(el.currentTime - latestTarget);
+      if (drift <= 0.25 && !el.seeking) return;
+
+      const now = Date.now();
+      if (now - lastReloadResetAtRef.current < 800) return;
+      lastReloadResetAtRef.current = now;
+
+      // iOS Chrome/Safari (WKWebView) can silently drop or stall currentTime seeks
+      // on blob: URLs even when seekable reports [0..duration]. Force a clean reset.
+      if (isPlayingRef.current) {
+        try {
+          el.load();
+          el.play().catch(() => {});
+        } catch {}
+      } else if (onForceReloadRef.current) {
+        onForceReloadRef.current();
+      } else {
+        try { el.load(); } catch {}
+      }
+    }, 220);
+  }, []);
 
   const seekVideoElement = React.useCallback((el: HTMLVideoElement, target: number) => {
     const canSeekTarget = (() => {
@@ -93,7 +139,6 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
 
     // Chrome/Edge MediaRecorder WebM blobs often lack EBML Cues/Duration headers,
     // causing el.currentTime = 0 to be ignored while stuck at the paused frame.
-    // Reloading the element cleanly resets the hardware decoder back to frame 0.
     if (target <= 0.05 && el.currentTime > 0.2 && !canSeekTarget) {
       const now = Date.now();
       if (now - lastReloadResetAtRef.current > 400) {
@@ -105,10 +150,18 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
       }
     }
 
+    // On iOS WebKit, seeking paused video to 0.001 instead of exact 0 prevents
+    // AVPlayer from stalling on frame 0 or leaving the prior paused frame painted.
+    const seekTarget = !isPlayingRef.current && target === 0 && Number.isFinite(el.duration) && el.duration > 0.01
+      ? 0.001
+      : target;
+
     try {
-      el.currentTime = target;
+      el.currentTime = seekTarget;
     } catch {}
-  }, []);
+
+    armSeekWatchdog(el, target);
+  }, [armSeekWatchdog]);
 
   // Sync position immediately when video metadata is loaded
   const syncPositionOnReady = React.useCallback(() => {
@@ -198,6 +251,10 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
         const el = localRef.current;
         if (!el) return;
         const target = expectedOffsetRef.current;
+        if (Math.abs(el.currentTime - target) <= 0.15 && seekWatchdogRef.current !== null) {
+          window.clearTimeout(seekWatchdogRef.current);
+          seekWatchdogRef.current = null;
+        }
         if (!isPlaying && Math.abs(el.currentTime - target) > 0.06) {
           seekVideoElement(el, target);
           return;

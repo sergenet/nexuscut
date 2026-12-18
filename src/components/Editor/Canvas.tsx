@@ -26,6 +26,11 @@ export default function Canvas() {
   }, [isRecordingVoiceover]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [previewScale, setPreviewScale] = useState(1);
+  const [videoResetNonce, setVideoResetNonce] = useState(0);
+  const isIOSWebKit = typeof navigator !== 'undefined' && (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
 
   // VideoEditor keeps desktop and mobile layouts mounted and hides one with
   // CSS. Only the visible canvas may drive the shared Zustand playback clock
@@ -168,12 +173,28 @@ export default function Canvas() {
       const offset = targetVideo
         ? Math.max(0, targetTime - (targetVideo.start || 0) + (targetVideo.sourceStart || 0))
         : 0;
-      const isUnseekableAtStart = offset <= 0.05 && vid.currentTime > 0.2
-        && (!Number.isFinite(vid.duration) || vid.seekable.length === 0);
-      if (isUnseekableAtStart) {
-        try { vid.load(); } catch {}
+      const needsHardReset = Math.abs(vid.currentTime - offset) > 0.15 && (
+        isIOSWebKit || (offset <= 0.05 && (!Number.isFinite(vid.duration) || vid.seekable.length === 0))
+      );
+      if (needsHardReset) {
+        // iOS Chrome/Safari (WKWebView/AVPlayer) frequently ignores currentTime seeks
+        // on paused blob: videos. Remounting the <video> tears down the stuck AVPlayer
+        // and guarantees playback and preview reset cleanly to the clip start.
+        if (state.isPlaying) {
+          if (offset <= 0.05) {
+            try { vid.load(); } catch {}
+          } else {
+            try { vid.currentTime = offset; } catch {}
+          }
+          vid.play().catch(() => {});
+        } else {
+          setVideoResetNonce((n) => n + 1);
+        }
       } else {
-        try { vid.currentTime = offset; } catch {}
+        const seekTarget = !state.isPlaying && offset === 0 && Number.isFinite(vid.duration) && vid.duration > 0.01
+          ? 0.001
+          : offset;
+        try { vid.currentTime = seekTarget; } catch {}
       }
     }
     const audioSegs = state.tracks.filter(t => !t.isHidden).flatMap(t => t.segments.filter(s => s.type === 'audio'));
@@ -186,7 +207,7 @@ export default function Canvas() {
         try { el.currentTime = Math.max(0, target); } catch {}
       }
     });
-  }, [setCurrentTime]);
+  }, [isIOSWebKit, setCurrentTime]);
 
   useEffect(() => {
     const handleReset = () => seekMediaToTimeline(0);
@@ -272,7 +293,7 @@ export default function Canvas() {
               />
             ) : (
               <TrackVideo
-                key={activeVideo.src}
+                key={`${activeVideo.src}:${videoResetNonce}`}
                 ref={videoRef}
                 activeVideo={activeVideo}
                 currentTime={currentTime}
@@ -280,6 +301,7 @@ export default function Canvas() {
                 isMuted={effectiveMuted}
                 frameMode={frameMode}
                 onDurationResolved={handleDurationResolved}
+                onForceReload={() => setVideoResetNonce((n) => n + 1)}
               />
             )
           ) : (
@@ -412,7 +434,8 @@ export default function Canvas() {
         <div className="flex items-center justify-center gap-3 md:gap-6 max-sm:landscape:gap-0">
           <button 
             onClick={() => {
-              seekMediaToTimeline(0);
+              // Dispatching timeline_reset_to_start triggers both Canvas's
+              // seekMediaToTimeline(0) listener and Timeline's scroll-to-0 reset once.
               window.dispatchEvent(new Event('timeline_reset_to_start'));
             }}
             className="text-neutral-400 hover:text-white transition-colors max-sm:landscape:hidden"
@@ -428,7 +451,7 @@ export default function Canvas() {
                 const rewinding = latest.videoDuration > 0 && latest.currentTime >= latest.videoDuration - 0.05;
                 const startAt = rewinding ? 0 : latest.currentTime;
                 if (rewinding) {
-                  seekMediaToTimeline(0);
+                  setCurrentTime(0);
                 }
                 // Trigger play() and unlock Web Audio synchronously inside the tap
                 // gesture so iOS Safari plays both unmuted <video> and Web Audio
@@ -440,12 +463,13 @@ export default function Canvas() {
                   const targetVideo = latestVideoTrack?.segments.find(s => startAt >= s.start && startAt < s.end);
                   if (targetVideo) {
                     const offset = Math.max(0, startAt - (targetVideo.start || 0) + (targetVideo.sourceStart || 0));
-                    const isUnseekableAtStart = offset <= 0.05 && vid.currentTime > 0.2
-                      && (!Number.isFinite(vid.duration) || vid.seekable.length === 0);
-                    if (isUnseekableAtStart) {
+                    const needsHardResetToStart = offset <= 0.05 && vid.currentTime > 0.15 && (
+                      isIOSWebKit || !Number.isFinite(vid.duration) || vid.seekable.length === 0
+                    );
+                    if (needsHardResetToStart) {
                       try { vid.load(); } catch {}
                     } else if (Math.abs(vid.currentTime - offset) > 0.04) {
-                      try { vid.currentTime = offset; } catch {}
+                      try { vid.currentTime = offset === 0 ? 0.001 : offset; } catch {}
                     }
                     vid.play().catch(() => {});
                   }
