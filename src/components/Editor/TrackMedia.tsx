@@ -69,20 +69,58 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
   }, [activeVideo.id, activeVideo.src]);
 
   const expectedOffset = Math.max(0, currentTime - (activeVideo.start || 0) + (activeVideo.sourceStart || 0));
+  const expectedOffsetRef = useRef(expectedOffset);
+  expectedOffsetRef.current = expectedOffset;
+  const lastReloadResetAtRef = useRef(0);
   const expectedVol = isMuted ? 0 : Math.min(1, Math.max(0, activeVideo.volume ?? 1));
   // On iOS Safari HTMLMediaElement.volume is read-only; only .muted actually mutes playback.
   const effectiveMuted = isMuted || expectedVol === 0;
+
+  const seekVideoElement = React.useCallback((el: HTMLVideoElement, target: number) => {
+    const canSeekTarget = (() => {
+      try {
+        if (!Number.isFinite(el.duration) || el.seekable.length === 0) return false;
+        for (let i = 0; i < el.seekable.length; i++) {
+          if (target >= el.seekable.start(i) - 0.05 && target <= el.seekable.end(i) + 0.05) {
+            return true;
+          }
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    })();
+
+    // Chrome/Edge MediaRecorder WebM blobs often lack EBML Cues/Duration headers,
+    // causing el.currentTime = 0 to be ignored while stuck at the paused frame.
+    // Reloading the element cleanly resets the hardware decoder back to frame 0.
+    if (target <= 0.05 && el.currentTime > 0.2 && !canSeekTarget) {
+      const now = Date.now();
+      if (now - lastReloadResetAtRef.current > 400) {
+        lastReloadResetAtRef.current = now;
+        try {
+          el.load();
+          return;
+        } catch {}
+      }
+    }
+
+    try {
+      el.currentTime = target;
+    } catch {}
+  }, []);
 
   // Sync position immediately when video metadata is loaded
   const syncPositionOnReady = React.useCallback(() => {
     reportDuration();
     const el = localRef.current;
     if (!el) return;
+    const target = expectedOffsetRef.current;
     if (el.paused) {
       // On iOS Safari, nudging currentTime to 0.001 when parked at 0 forces
       // the hardware decoder to paint the first frame instead of a black box.
-      const targetOffset = expectedOffset === 0 && el.duration > 0.01 ? 0.001 : expectedOffset;
-      if (Math.abs(el.currentTime - targetOffset) > 0.04 || (expectedOffset === 0 && el.currentTime === 0)) {
+      const targetOffset = target === 0 && Number.isFinite(el.duration) && el.duration > 0.01 ? 0.001 : target;
+      if (Math.abs(el.currentTime - targetOffset) > 0.04 || (target === 0 && el.currentTime === 0 && Number.isFinite(el.duration))) {
         try {
           el.currentTime = targetOffset;
         } catch {}
@@ -91,7 +129,7 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
     if (isPlaying && el.paused) {
       el.play().catch(e => console.log('Video play after metadata prevented', e));
     }
-  }, [expectedOffset, isPlaying, reportDuration]);
+  }, [isPlaying, reportDuration]);
 
   // Main video playback and seek synchronizer
   useEffect(() => {
@@ -108,18 +146,14 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
     if (isPlaying) {
       if (el.paused) {
         if (Math.abs(el.currentTime - expectedOffset) > 0.03) {
-          try {
-            el.currentTime = expectedOffset;
-          } catch {}
+          seekVideoElement(el, expectedOffset);
         }
         el.play().catch(e => console.log('Video play prevented', e));
       } else {
         // While actively playing, resync on discontinuous jump
         const drift = Math.abs(el.currentTime - expectedOffset);
         if (drift > 0.45) {
-          try {
-            el.currentTime = expectedOffset;
-          } catch {}
+          seekVideoElement(el, expectedOffset);
         }
       }
     } else {
@@ -129,12 +163,10 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
       // Strict sample-accurate seek when paused or scrubbing
       const drift = Math.abs(el.currentTime - expectedOffset);
       if (drift > 0.02) {
-        try {
-          el.currentTime = expectedOffset;
-        } catch {}
+        seekVideoElement(el, expectedOffset);
       }
     }
-  }, [expectedOffset, expectedVol, effectiveMuted, isPlaying, isMuted]);
+  }, [expectedOffset, expectedVol, effectiveMuted, isPlaying, isMuted, seekVideoElement]);
 
   const visualEffectFilter: Record<string, string> = {
     mono: 'grayscale(1)',
@@ -158,12 +190,19 @@ export const TrackVideo = React.memo(React.forwardRef<HTMLVideoElement, TrackVid
       playsInline
       preload="auto"
       onLoadedMetadata={syncPositionOnReady}
+      onLoadedData={syncPositionOnReady}
       onDurationChange={reportDuration}
       onCanPlay={syncPositionOnReady}
       onError={handleVideoError}
       onSeeked={() => {
         const el = localRef.current;
-        if (el && isPlaying && el.paused) {
+        if (!el) return;
+        const target = expectedOffsetRef.current;
+        if (!isPlaying && Math.abs(el.currentTime - target) > 0.06) {
+          seekVideoElement(el, target);
+          return;
+        }
+        if (isPlaying && el.paused) {
           el.play().catch(() => {});
         }
       }}

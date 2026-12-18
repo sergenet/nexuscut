@@ -159,17 +159,25 @@ export default function Canvas() {
 
   const seekMediaToTimeline = React.useCallback((targetTime: number) => {
     setCurrentTime(targetTime);
+    const state = useEditorStore.getState();
+    const vTrack = state.tracks.filter(t => !t.isHidden).find(t => t.type === 'video');
     if (videoRef.current) {
-      const vTrack = visibleTracks.find(t => t.type === 'video');
-      const targetVideo = vTrack?.segments.find(s => targetTime >= s.start && targetTime < s.end);
-      if (targetVideo) {
-        const offset = Math.max(0, targetTime - (targetVideo.start || 0) + (targetVideo.sourceStart || 0));
-        try { videoRef.current.currentTime = offset; } catch {}
+      const vid = videoRef.current;
+      const targetVideo = vTrack?.segments.find(s => targetTime >= s.start && targetTime < s.end)
+        || vTrack?.segments.find(s => targetTime >= s.start && targetTime <= s.end);
+      const offset = targetVideo
+        ? Math.max(0, targetTime - (targetVideo.start || 0) + (targetVideo.sourceStart || 0))
+        : 0;
+      const isUnseekableAtStart = offset <= 0.05 && vid.currentTime > 0.2
+        && (!Number.isFinite(vid.duration) || vid.seekable.length === 0);
+      if (isUnseekableAtStart) {
+        try { vid.load(); } catch {}
       } else {
-        try { videoRef.current.currentTime = 0; } catch {}
+        try { vid.currentTime = offset; } catch {}
       }
     }
-    allAudioSegments.forEach(seg => {
+    const audioSegs = state.tracks.filter(t => !t.isHidden).flatMap(t => t.segments.filter(s => s.type === 'audio'));
+    audioSegs.forEach(seg => {
       const el = audioRefs.current[seg.id];
       if (el) {
         const target = targetTime >= seg.start && targetTime < seg.end
@@ -178,7 +186,7 @@ export default function Canvas() {
         try { el.currentTime = Math.max(0, target); } catch {}
       }
     });
-  }, [allAudioSegments, visibleTracks, setCurrentTime]);
+  }, [setCurrentTime]);
 
   useEffect(() => {
     const handleReset = () => seekMediaToTimeline(0);
@@ -405,7 +413,7 @@ export default function Canvas() {
           <button 
             onClick={() => {
               seekMediaToTimeline(0);
-              if (window.innerWidth < 1024) window.dispatchEvent(new Event('timeline_reset_to_start'));
+              window.dispatchEvent(new Event('timeline_reset_to_start'));
             }}
             className="text-neutral-400 hover:text-white transition-colors max-sm:landscape:hidden"
             title="Send timeline to beginning"
@@ -415,9 +423,10 @@ export default function Canvas() {
           
           <button 
             onClick={() => {
-              if (!isPlaying) {
-                const rewinding = videoDuration > 0 && currentTime >= videoDuration - 0.05;
-                const startAt = rewinding ? 0 : currentTime;
+              const latest = useEditorStore.getState();
+              if (!latest.isPlaying) {
+                const rewinding = latest.videoDuration > 0 && latest.currentTime >= latest.videoDuration - 0.05;
+                const startAt = rewinding ? 0 : latest.currentTime;
                 if (rewinding) {
                   seekMediaToTimeline(0);
                 }
@@ -426,17 +435,23 @@ export default function Canvas() {
                 // voiceover tracks simultaneously without pausing either.
                 unlockWebAudioPlayback();
                 const vid = videoRef.current;
+                const latestVideoTrack = latest.tracks.filter(t => !t.isHidden).find(t => t.type === 'video');
                 if (vid && vid.paused) {
-                  const targetVideo = videoTrack?.segments.find(s => startAt >= s.start && startAt < s.end);
+                  const targetVideo = latestVideoTrack?.segments.find(s => startAt >= s.start && startAt < s.end);
                   if (targetVideo) {
                     const offset = Math.max(0, startAt - (targetVideo.start || 0) + (targetVideo.sourceStart || 0));
-                    if (Math.abs(vid.currentTime - offset) > 0.04) {
+                    const isUnseekableAtStart = offset <= 0.05 && vid.currentTime > 0.2
+                      && (!Number.isFinite(vid.duration) || vid.seekable.length === 0);
+                    if (isUnseekableAtStart) {
+                      try { vid.load(); } catch {}
+                    } else if (Math.abs(vid.currentTime - offset) > 0.04) {
                       try { vid.currentTime = offset; } catch {}
                     }
                     vid.play().catch(() => {});
                   }
                 }
-                allAudioSegments.forEach(seg => {
+                const latestAudioSegments = latest.tracks.filter(t => !t.isHidden).flatMap(t => t.segments.filter(s => s.type === 'audio'));
+                latestAudioSegments.forEach(seg => {
                   const el = audioRefs.current[seg.id];
                   if (el && el.paused && startAt >= seg.start && startAt < seg.end) {
                     const target = Math.max(0, startAt - seg.start + (seg.sourceStart || 0));
