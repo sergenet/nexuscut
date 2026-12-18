@@ -55,6 +55,24 @@ function stripLeadingHeading(markdown: string): string {
   return match ? markdown.slice(match[0].length) : markdown;
 }
 
+/**
+ * Soro drafts imported from nexuscut.io itself carry a sourceUrl such as
+ * `https://nexuscut.io/how-to-create-jump-cuts` while the post is served at
+ * `/blog/how-to-create-jump-cuts`. Rendering that as the "Original source"
+ * link emits an internal link to a redirecting URL, which Google Search
+ * Console reports as "Page with redirect" and re-reports on every validation
+ * run. A source link back to this same site adds nothing for readers, so it is
+ * omitted.
+ */
+function isSelfSourceUrl(sourceUrl: string): boolean {
+  try {
+    const host = new URL(sourceUrl).hostname.toLowerCase().replace(/^www\./, '');
+    return host === 'nexuscut.io';
+  } catch {
+    return false;
+  }
+}
+
 export const revalidate = 60;
 
 export default async function BlogPostPage({
@@ -70,6 +88,8 @@ export default async function BlogPostPage({
   }
 
   const date = post.publishedAt ?? post.importedAt;
+  const sourceUrl =
+    post.sourceUrl && !isSelfSourceUrl(post.sourceUrl) ? post.sourceUrl : null;
 
   return (
     <div className="min-h-screen bg-gray-950 text-white font-sans flex flex-col">
@@ -117,16 +137,16 @@ export default async function BlogPostPage({
           </figure>
         )}
 
-        {post.sourceUrl && (
+        {sourceUrl && (
           <div className="mb-8 text-sm text-gray-500 flex items-center gap-2">
             <span>Original source</span>
             <Link
-              href={post.sourceUrl}
+              href={sourceUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 hover:text-fuchsia-400"
             >
-              {post.sourceUrl}
+              {sourceUrl}
               <ExternalLink className="w-3 h-3" />
             </Link>
           </div>
