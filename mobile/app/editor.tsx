@@ -90,8 +90,21 @@ import EmailSignIn from '../components/EmailSignIn';
 import { fetchExportAllowance, type ExportAllowance } from '../lib/export-allowance';
 import { recordExportAndMaybeRequestReview } from '../lib/store-review';
 import { Platform } from 'react-native';
-import { File, Paths } from 'expo-file-system';
+import { File, FileMode, Paths } from 'expo-file-system';
 import * as MediaLibrary from 'expo-media-library/legacy';
+
+const MOBILE_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB raw binary slices
+
+function makeUploadUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
 
 const WebSlider = ({ value, min, max, step, onChange }: WebSliderProps) => {
   if (Platform.OS === 'web') {
@@ -1324,34 +1337,25 @@ export default function Editor() {
         const videoSegments = videoTrack?.segments.filter(segment => segment.src && segment.type === 'video') || [];
         if (videoSegments.length === 0) throw new Error('Add at least one video clip before exporting.');
 
-        const formData = new FormData();
+        const fields: Record<string, string> = {};
+        const uploadQueue: Array<{ fieldName: string; uri: string; label: string }> = [];
         const sourceIndexes = new Map<string, number>();
         for (const segment of videoSegments) {
           if (exportRunIdRef.current !== runId) return;
           if (!segment.src || sourceIndexes.has(segment.src)) continue;
           const index = sourceIndexes.size;
           sourceIndexes.set(segment.src, index);
-          if (Platform.OS === 'web') {
-            const sourceResponse = await fetch(segment.src);
-            if (exportRunIdRef.current !== runId) return;
-            formData.append(`videoFile_${index}`, await sourceResponse.blob(), `video-${index}.mp4`);
-          } else {
-            formData.append(`videoFile_${index}`, {
-              uri: segment.src,
-              name: `video-${index}.mp4`,
-              type: 'video/mp4',
-            } as unknown as Blob);
-          }
+          uploadQueue.push({ fieldName: `videoFile_${index}`, uri: segment.src, label: `video-${index}.mp4` });
         }
 
-        formData.append('activeSegments', JSON.stringify(videoSegments.map(segment => ({
+        fields.activeSegments = JSON.stringify(videoSegments.map(segment => ({
           start: segment.start,
           end: segment.end,
           sourceStart: segment.trimStart || 0,
           transitionOut: segment.transitionOut,
           volume: 1,
           fileIndex: segment.src ? sourceIndexes.get(segment.src) : undefined,
-        }))));
+        })));
 
         const captions = tracks.filter(track => track.type === 'text').flatMap(track => track.segments.map(segment => ({
           text: segment.text || '',
@@ -1364,7 +1368,7 @@ export default function Editor() {
           color: segment.color,
           isTitle: true,
         })));
-        formData.append('captions', JSON.stringify(captions));
+        fields.captions = JSON.stringify(captions);
 
         const audioSegments = tracks
           .filter(track => track.type === 'audio')
@@ -1381,18 +1385,7 @@ export default function Editor() {
             audioIndexes.set(segment.src, idx);
             const isWav = segment.src.toLowerCase().endsWith('.wav');
             const ext = isWav ? 'wav' : 'm4a';
-            const mime = isWav ? 'audio/wav' : 'audio/mp4';
-            if (Platform.OS === 'web') {
-              const audioResp = await fetch(segment.src);
-              if (exportRunIdRef.current !== runId) return;
-              formData.append(`audioFile_${idx}`, await audioResp.blob(), `audio-${idx}.${ext}`);
-            } else {
-              formData.append(`audioFile_${idx}`, {
-                uri: segment.src,
-                name: `audio-${idx}.${ext}`,
-                type: mime,
-              } as unknown as Blob);
-            }
+            uploadQueue.push({ fieldName: `audioFile_${idx}`, uri: segment.src, label: `audio-${idx}.${ext}` });
           }
           audioFxPayload.push({
             fileIndex: idx,
@@ -1402,37 +1395,173 @@ export default function Editor() {
             volume: 1,
           });
         }
-        formData.append('audioFx', JSON.stringify(audioFxPayload));
-        formData.append('brollSegments', '[]');
+        fields.audioFx = JSON.stringify(audioFxPayload);
+        fields.brollSegments = '[]';
         const outputWidth = aspectRatio === 'custom' ? Number(customWidth) : aspectRatio === '9:16' ? 1080 : aspectRatio === '1:1' ? 1080 : 1920;
         const outputHeight = aspectRatio === 'custom' ? Number(customHeight) : aspectRatio === '9:16' ? 1920 : aspectRatio === '1:1' ? 1080 : 1080;
         if (!Number.isFinite(outputWidth) || !Number.isFinite(outputHeight) || outputWidth < 16 || outputHeight < 16) {
           throw new Error('Enter valid export dimensions of at least 16 × 16 pixels.');
         }
-        formData.append('vw', String(Math.round(outputWidth)));
-        formData.append('vh', String(Math.round(outputHeight)));
-        formData.append('exportQuality', 'high');
-        formData.append('framingMode', 'fill');
+        fields.vw = String(Math.round(outputWidth));
+        fields.vh = String(Math.round(outputHeight));
+        fields.exportQuality = 'high';
+        fields.framingMode = 'fill';
 
         if (exportRunIdRef.current !== runId) return;
         setLiveLogs(['Uploading media to the NexusCut renderer…']);
         const headers = await accountHeaders();
         if (exportRunIdRef.current !== runId) return;
 
+        // Upload every video/audio source in 4 MB binary chunks so large 4K iOS &
+        // Android recordings never hit FormData truncation, OOM, or proxy timeouts.
+        const uploadedFiles: Record<string, string> = {};
+        const sendChunk = async (
+          uploadId: string,
+          chunkIndex: number,
+          totalChunks: number,
+          chunkBytes: Uint8Array<ArrayBuffer>,
+        ) => {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (exportRunIdRef.current !== runId) throw new Error('Export cancelled.');
+            const controller = new AbortController();
+            exportAbortRef.current = controller;
+            try {
+              const resp = await fetch(`${apiBase}/api/export/chunk`, {
+                method: 'POST',
+                headers: {
+                  ...headers,
+                  'Content-Type': 'application/octet-stream',
+                  'X-Upload-Id': uploadId,
+                  'X-Chunk-Index': String(chunkIndex),
+                  'X-Total-Chunks': String(totalChunks),
+                },
+                body: chunkBytes,
+                signal: controller.signal,
+              });
+              exportAbortRef.current = null;
+              if (resp.ok) return;
+              let errText = `Upload chunk failed (${resp.status})`;
+              try {
+                const parsed = (await resp.json()) as { error?: string };
+                if (parsed.error) errText = parsed.error;
+              } catch {}
+              if (resp.status === 413) {
+                throw new Error('This original video is larger than the 1 GB upload limit.');
+              }
+              throw new Error(errText);
+            } catch (chunkErr: unknown) {
+              exportAbortRef.current = null;
+              const msg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+              if (exportRunIdRef.current !== runId || /1 GB|cancelled|abort/i.test(msg) || attempt === 2) {
+                throw chunkErr;
+              }
+              await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+            }
+          }
+        };
+
+        for (let filePos = 0; filePos < uploadQueue.length; filePos += 1) {
+          if (exportRunIdRef.current !== runId) return;
+          const item = uploadQueue[filePos];
+          const uploadId = makeUploadUuid();
+          const fileTag = uploadQueue.length > 1 ? ` (${filePos + 1}/${uploadQueue.length})` : '';
+
+          if (Platform.OS === 'web') {
+            const sourceResponse = await fetch(item.uri);
+            if (exportRunIdRef.current !== runId) return;
+            const blob = await sourceResponse.blob();
+            if (!blob.size) throw new Error(`Could not read ${item.label}. Please re-import it and try again.`);
+            const totalChunks = Math.max(1, Math.ceil(blob.size / MOBILE_UPLOAD_CHUNK_BYTES));
+            for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+              const start = chunkIndex * MOBILE_UPLOAD_CHUNK_BYTES;
+              const end = Math.min(blob.size, start + MOBILE_UPLOAD_CHUNK_BYTES);
+              const slice = new Uint8Array(await blob.slice(start, end).arrayBuffer());
+              await sendChunk(uploadId, chunkIndex, totalChunks, slice);
+              const pct = Math.min(100, Math.round((end / blob.size) * 100));
+              setLiveLogs([`Uploading media${fileTag} — ${pct}% (${(end / 1048576).toFixed(1)} MB of ${(blob.size / 1048576).toFixed(1)} MB)…`]);
+            }
+          } else {
+            // Stream 4 MB chunks directly from disk on iOS & Android without loading
+            // multi-hundred-MB phone videos into JS memory.
+            let streamedFromDisk = false;
+            try {
+              const nativeFile = new File(item.uri);
+              const fileSize = nativeFile.size;
+              if (fileSize > 0) {
+                const totalChunks = Math.max(1, Math.ceil(fileSize / MOBILE_UPLOAD_CHUNK_BYTES));
+                const handle = nativeFile.open(FileMode.ReadOnly);
+                try {
+                  let bytesSent = 0;
+                  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+                    if (exportRunIdRef.current !== runId) return;
+                    const toRead = Math.min(MOBILE_UPLOAD_CHUNK_BYTES, fileSize - bytesSent);
+                    const slice = handle.readBytes(toRead);
+                    if (!slice || slice.byteLength === 0) {
+                      throw new Error(`Could not read ${item.label} from device storage.`);
+                    }
+                    await sendChunk(uploadId, chunkIndex, totalChunks, slice);
+                    bytesSent += slice.byteLength;
+                    const pct = Math.min(100, Math.round((bytesSent / fileSize) * 100));
+                    setLiveLogs([`Uploading media${fileTag} — ${pct}% (${(bytesSent / 1048576).toFixed(1)} MB of ${(fileSize / 1048576).toFixed(1)} MB)…`]);
+                  }
+                  streamedFromDisk = true;
+                } finally {
+                  try { handle.close(); } catch {}
+                }
+              }
+            } catch (diskErr) {
+              if (exportRunIdRef.current !== runId) return;
+              // If the URI couldn't be opened directly (e.g., remote URL or provider URI),
+              // fall back below; otherwise rethrow real upload errors.
+              const msg = diskErr instanceof Error ? diskErr.message : String(diskErr);
+              if (/1 GB|Upload chunk failed|network|abort|cancelled/i.test(msg)) {
+                throw diskErr;
+              }
+            }
+
+            if (!streamedFromDisk) {
+              const resp = await fetch(item.uri);
+              if (exportRunIdRef.current !== runId) return;
+              const buf = await resp.arrayBuffer();
+              if (!buf.byteLength) throw new Error(`Could not read ${item.label}. Please re-import it and try again.`);
+              const totalChunks = Math.max(1, Math.ceil(buf.byteLength / MOBILE_UPLOAD_CHUNK_BYTES));
+              for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+                const start = chunkIndex * MOBILE_UPLOAD_CHUNK_BYTES;
+                const end = Math.min(buf.byteLength, start + MOBILE_UPLOAD_CHUNK_BYTES);
+                const slice = new Uint8Array(buf.slice(start, end));
+                await sendChunk(uploadId, chunkIndex, totalChunks, slice);
+                const pct = Math.min(100, Math.round((end / buf.byteLength) * 100));
+                setLiveLogs([`Uploading media${fileTag} — ${pct}% (${(end / 1048576).toFixed(1)} MB of ${(buf.byteLength / 1048576).toFixed(1)} MB)…`]);
+              }
+            }
+          }
+
+          uploadedFiles[item.fieldName] = uploadId;
+        }
+
+        if (exportRunIdRef.current !== runId) return;
+        setLiveLogs(['Starting video export on NexusCut…']);
+
         // Signed in: the account pays and is gated. Signed out: this install's
-        // allowance applies. AbortController lets the user stop mid-upload.
+        // allowance applies. AbortController lets the user stop mid-submit.
         const uploadController = new AbortController();
         exportAbortRef.current = uploadController;
         const submission = await fetch(`${apiBase}/api/export`, {
           method: 'POST',
-          body: formData,
-          headers,
+          body: JSON.stringify({ fields, uploadedFiles }),
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+          },
           signal: uploadController.signal,
         });
         exportAbortRef.current = null;
         if (exportRunIdRef.current !== runId) return;
 
-        const submissionData: { jobId?: string; error?: string; code?: string } = await submission.json();
+        let submissionData: { jobId?: string; error?: string; code?: string } = {};
+        try {
+          submissionData = (await submission.json()) as { jobId?: string; error?: string; code?: string };
+        } catch {}
         if (exportRunIdRef.current !== runId) return;
         if (submissionData.code === 'EXPORT_LIMIT') {
           // Free allowance is spent: this is the upgrade moment, not an error.
@@ -1503,10 +1632,23 @@ export default function Editor() {
             const permission = await MediaLibrary.requestPermissionsAsync();
             if (exportRunIdRef.current !== runId) return;
             if (!permission.granted) throw new Error('Photo-library permission is required to save the exported video.');
+            setLiveLogs(['Downloading rendered video…']);
             const destination = new File(Paths.cache, `NexusCut_Export_${Date.now()}.mp4`);
-            const downloaded = await File.downloadFileAsync(downloadUrl, destination, { idempotent: true });
-            if (exportRunIdRef.current !== runId) return;
+            let downloaded: File | null = null;
+            for (let dlAttempt = 0; dlAttempt < 3; dlAttempt += 1) {
+              if (exportRunIdRef.current !== runId) return;
+              try {
+                downloaded = await File.downloadFileAsync(downloadUrl, destination, { idempotent: true });
+                break;
+              } catch (dlErr) {
+                if (dlAttempt === 2 || exportRunIdRef.current !== runId) throw dlErr;
+                await new Promise((r) => setTimeout(r, 600 * (dlAttempt + 1)));
+              }
+            }
+            if (!downloaded || exportRunIdRef.current !== runId) return;
+            setLiveLogs(['Saving to your Photos / Gallery…']);
             await MediaLibrary.createAssetAsync(downloaded.uri);
+            try { downloaded.delete(); } catch {}
             if (exportRunIdRef.current !== runId) return;
             setIsExporting(false);
             setExportProgress(100);
@@ -2412,6 +2554,7 @@ export default function Editor() {
                 style={styles.playBtn}
                 onPress={() => {
                   const state = useEditorStore.getState();
+                  state.setActivePreviewMode('program');
                   state.setCurrentTime(0);
                   const firstSeg = state.tracks.find(t => t.id === 'video-1')?.segments.find(s => 0 >= s.start && 0 < s.end);
                   const targetOffset = firstSeg ? (firstSeg.trimStart || 0) : 0;
@@ -2434,6 +2577,7 @@ export default function Editor() {
                 onPress={() => {
                   const state = useEditorStore.getState();
                   if (!state.isPlaying) {
+                    state.setActivePreviewMode('program');
                     const rewinding = state.videoDuration > 0 && state.currentTime >= state.videoDuration - 0.05;
                     const startAt = rewinding ? 0 : state.currentTime;
                     if (rewinding) state.setCurrentTime(0);
