@@ -62,24 +62,30 @@ export default function Timeline() {
   ).current;
 
   // Ruler Scrubbing Engine
+  const RULER_HEADER_WIDTH = 80;
   const initialRulerClickX = useRef(0);
   const rulerPanResponder = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onPanResponderGrant: (evt) => {
-        useEditorStore.getState().setActivePreviewMode('program');
-        useEditorStore.getState().setIsPlaying(false); // Pause video when grabbed
-        initialRulerClickX.current = evt.nativeEvent.locationX;
-        if (initialRulerClickX.current >= 0) {
-          setCurrentTime(Math.max(0, initialRulerClickX.current / zoomLevel));
-        }
+        const state = useEditorStore.getState();
+        state.setActivePreviewMode('program');
+        state.setIsPlaying(false); // Pause video when grabbed
+        const trackX = evt.nativeEvent.locationX - RULER_HEADER_WIDTH;
+        initialRulerClickX.current = trackX;
+        const clampedTime = trackX <= 10
+          ? 0
+          : Math.min(state.videoDuration, Math.max(0, trackX / state.zoomLevel));
+        state.setCurrentTime(clampedTime);
       },
       onPanResponderMove: (_, gestureState) => {
-        setActivePreviewMode('program');
+        const state = useEditorStore.getState();
+        state.setActivePreviewMode('program');
         const moveX = initialRulerClickX.current + gestureState.dx;
-        if (moveX >= 0) {
-          setCurrentTime(Math.max(0, moveX / zoomLevel));
-        }
+        const clampedTime = moveX <= 10
+          ? 0
+          : Math.min(state.videoDuration, Math.max(0, moveX / state.zoomLevel));
+        state.setCurrentTime(clampedTime);
       }
     })
   ).current;

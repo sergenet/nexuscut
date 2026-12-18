@@ -88,6 +88,7 @@ import { randomId } from '../lib/random-id';
 import { accountHeaders } from '../lib/account';
 import EmailSignIn from '../components/EmailSignIn';
 import { fetchExportAllowance, type ExportAllowance } from '../lib/export-allowance';
+import { recordExportAndMaybeRequestReview } from '../lib/store-review';
 import { Platform } from 'react-native';
 import { File, Paths } from 'expo-file-system';
 import * as MediaLibrary from 'expo-media-library/legacy';
@@ -539,6 +540,14 @@ export default function Editor() {
 
   // Sync Video with Timeline (Native and Web) and mute speaker during voiceover recording
   useEffect(() => {
+    const state = useEditorStore.getState();
+    const videoTrack = state.tracks.find(t => t.id === 'video-1');
+    const currentSeg = videoTrack?.segments.find(s => state.currentTime >= s.start && state.currentTime < s.end)
+      || (!isPlaying ? videoTrack?.segments.find(s => state.currentTime >= s.start && state.currentTime <= s.end) : undefined);
+    const localTime = currentSeg
+      ? Math.max(0, (state.currentTime - currentSeg.start) + (currentSeg.trimStart || 0))
+      : 0;
+
     if (Platform.OS === 'web') {
       if (webVideoRef.current) {
         webVideoRef.current.muted = isRecordingVoiceover;
@@ -548,8 +557,18 @@ export default function Editor() {
       }
     } else if (player) {
       player.muted = isRecordingVoiceover;
-      if (isPlaying) player.play();
-      else player.pause();
+      if (isPlaying) {
+        if (currentSeg && currentSeg.src) {
+          if (Math.abs((player.currentTime || 0) - localTime) > 0.06) {
+            try { player.currentTime = localTime; } catch {}
+          }
+          try { player.play(); } catch {}
+        } else {
+          try { player.pause(); } catch {}
+        }
+      } else {
+        try { player.pause(); } catch {}
+      }
     }
   }, [isPlaying, isRecordingVoiceover, player, activeMedia]);
 
@@ -767,20 +786,55 @@ export default function Editor() {
   // Dynamic Video Swapping Engine
   useEffect(() => {
     const videoTrack = tracks.find(t => t.id === 'video-1');
-    const currentSegment = videoTrack?.segments.find(s => currentTime >= s.start && currentTime < s.end);
+    const currentSegment = videoTrack?.segments.find(s => currentTime >= s.start && currentTime < s.end)
+      || (!isPlaying ? videoTrack?.segments.find(s => currentTime >= s.start && currentTime <= s.end) : undefined);
     
     if (currentSegment && currentSegment.src) {
-      // Sync internal hardware time if drifting or if we just swapped
+      const localTime = Math.max(0, (currentTime - currentSegment.start) + (currentSegment.trimStart || 0));
+
+      // Sync internal hardware time if drifting or if we just swapped/scrubbed
       if (Platform.OS === 'web' && webVideoRef.current) {
-        const localTime = (currentTime - currentSegment.start) + (currentSegment.trimStart || 0);
-        if (Math.abs(webVideoRef.current.currentTime - localTime) > 0.1) {
-          webVideoRef.current.currentTime = localTime;
+        const vid = webVideoRef.current;
+        const drift = Math.abs(vid.currentTime - localTime);
+        const shouldSeek = isPlaying ? (vid.paused ? drift > 0.04 : drift > 0.45) : drift > 0.03;
+
+        if (shouldSeek) {
+          const isUnseekableAtStart = localTime <= 0.05 && vid.currentTime > 0.2
+            && (!Number.isFinite(vid.duration) || vid.seekable.length === 0);
+          if (isUnseekableAtStart) {
+            try { vid.load(); } catch {}
+          } else {
+            try { vid.currentTime = localTime; } catch {}
+          }
         }
 
-        if (isPlaying && webVideoRef.current.paused) {
-          const playPromise = webVideoRef.current.play();
+        if (isPlaying && vid.paused) {
+          const playPromise = vid.play();
           if (playPromise !== undefined) {
             playPromise.catch(() => {});
+          }
+        } else if (!isPlaying && !vid.paused) {
+          vid.pause();
+        }
+      } else if (Platform.OS !== 'web' && player) {
+        const currentNativeTime = Number.isFinite(player.currentTime) ? player.currentTime : 0;
+        const drift = Math.abs(currentNativeTime - localTime);
+
+        if (isPlaying) {
+          if (!player.playing) {
+            if (drift > 0.06) {
+              try { player.currentTime = localTime; } catch {}
+            }
+            try { player.play(); } catch {}
+          } else if (drift > 0.45) {
+            try { player.currentTime = localTime; } catch {}
+          }
+        } else {
+          if (player.playing) {
+            try { player.pause(); } catch {}
+          }
+          if (drift > 0.05) {
+            try { player.currentTime = localTime; } catch {}
           }
         }
       }
@@ -788,9 +842,11 @@ export default function Editor() {
       // We are over a blank spot in the timeline
       if (Platform.OS === 'web' && webVideoRef.current && !webVideoRef.current.paused) {
         webVideoRef.current.pause();
+      } else if (Platform.OS !== 'web' && player && player.playing) {
+        try { player.pause(); } catch {}
       }
     }
-  }, [currentTime, tracks, isPlaying]);
+  }, [currentTime, tracks, isPlaying, player]);
 
   // Global Web Drop Listener
   useEffect(() => {
@@ -1454,7 +1510,9 @@ export default function Editor() {
             if (exportRunIdRef.current !== runId) return;
             setIsExporting(false);
             setExportProgress(100);
-            Alert.alert('Export Complete', 'The rendered video was saved to your media library.');
+            Alert.alert('Export Complete', 'The rendered video was saved to your media library.', [
+              { text: 'OK', onPress: () => { void recordExportAndMaybeRequestReview(500); } },
+            ]);
             return;
           }
         }
@@ -2349,9 +2407,57 @@ export default function Editor() {
           
           <View style={styles.playbackControls}>
             <Text style={styles.timecode}>{formatTime(currentTime)} / {formatTime(videoDuration)}</Text>
-            <TouchableOpacity style={styles.playBtn} onPress={() => setIsPlaying(!isPlaying)}>
-              <Ionicons name={isPlaying ? "pause" : "play"} size={24} color="#10b981" />
-            </TouchableOpacity>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <TouchableOpacity
+                style={styles.playBtn}
+                onPress={() => {
+                  const state = useEditorStore.getState();
+                  state.setCurrentTime(0);
+                  const firstSeg = state.tracks.find(t => t.id === 'video-1')?.segments.find(s => 0 >= s.start && 0 < s.end);
+                  const targetOffset = firstSeg ? (firstSeg.trimStart || 0) : 0;
+                  if (Platform.OS === 'web' && webVideoRef.current) {
+                    const vid = webVideoRef.current;
+                    if (targetOffset <= 0.05 && vid.currentTime > 0.2 && (!Number.isFinite(vid.duration) || vid.seekable.length === 0)) {
+                      try { vid.load(); } catch {}
+                    } else {
+                      try { vid.currentTime = targetOffset; } catch {}
+                    }
+                  } else if (player) {
+                    try { player.currentTime = targetOffset; } catch {}
+                  }
+                }}
+              >
+                <Ionicons name="play-skip-back" size={18} color="#e4e4e7" />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.playBtn}
+                onPress={() => {
+                  const state = useEditorStore.getState();
+                  if (!state.isPlaying) {
+                    const rewinding = state.videoDuration > 0 && state.currentTime >= state.videoDuration - 0.05;
+                    const startAt = rewinding ? 0 : state.currentTime;
+                    if (rewinding) state.setCurrentTime(0);
+                    const seg = state.tracks.find(t => t.id === 'video-1')?.segments.find(s => startAt >= s.start && startAt < s.end);
+                    const offset = seg ? Math.max(0, (startAt - seg.start) + (seg.trimStart || 0)) : 0;
+                    if (Platform.OS === 'web' && webVideoRef.current) {
+                      const vid = webVideoRef.current;
+                      if (offset <= 0.05 && vid.currentTime > 0.2 && (!Number.isFinite(vid.duration) || vid.seekable.length === 0)) {
+                        try { vid.load(); } catch {}
+                      } else if (Math.abs(vid.currentTime - offset) > 0.04) {
+                        try { vid.currentTime = offset; } catch {}
+                      }
+                    } else if (player && seg) {
+                      try { player.currentTime = offset; } catch {}
+                    }
+                    setIsPlaying(true);
+                  } else {
+                    setIsPlaying(false);
+                  }
+                }}
+              >
+                <Ionicons name={isPlaying ? "pause" : "play"} size={24} color="#10b981" />
+              </TouchableOpacity>
+            </View>
             <TouchableOpacity style={styles.contextBtn}>
               <Text style={styles.contextBtnText}>+ Add Text</Text>
             </TouchableOpacity>
