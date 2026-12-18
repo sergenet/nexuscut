@@ -170,6 +170,16 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   exportRateState.set(ip, recentHits);
 
   try {
+    if (req.headers['content-length'] === '0') {
+      console.error('Export upload rejected: Content-Length is 0', {
+        contentType: req.headers['content-type'],
+        userAgent: req.headers['user-agent'],
+      });
+      return res.status(400).json({
+        code: 'EMPTY_UPLOAD',
+        error: 'Your browser sent an empty upload. Please refresh the page and try exporting again.',
+      });
+    }
     
     const data = await new Promise<UploadedForm>((resolve, reject) => {
       // Caption-heavy projects can legitimately exceed Busboy's 1 MB default
@@ -1101,7 +1111,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   } catch (error: unknown) {
     console.error('Export request error:', error);
     if (!res.headersSent) {
-      return res.status(500).json({ error: errorMessage(error) });
+      const msg = errorMessage(error);
+      if (/unexpected end of form/i.test(msg)) {
+        return res.status(400).json({
+          code: 'EMPTY_UPLOAD',
+          error: 'The upload ended before finishing. Please keep NexusCut open and try exporting again.',
+        });
+      }
+      return res.status(500).json({ error: msg });
     }
   }
 }

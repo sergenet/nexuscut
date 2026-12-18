@@ -26,53 +26,117 @@ type SavedProject = { version?: number; tracks?: Track[]; growthOptions?: SavedG
 type AccountSummary = { authenticated: boolean; email: string | null; planTier: string };
 const getErrorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+type PreparedUploadAsset = {
+  filename: string;
+  mime: string;
+  bytes?: Uint8Array;
+  file?: File;
+};
+
+type MultipartEntry =
+  | { name: string; value: string }
+  | { name: string; filename: string; contentType: string; bytes: Uint8Array };
+
+function isIOSBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+/**
+ * Serialize multipart/form-data directly into a contiguous Uint8Array so iOS
+ * Chrome/Safari (WKWebView) never hits the FormData+Blob Content-Length: 0 bug.
+ */
+function buildMultipartPayload(entries: MultipartEntry[]): { body: Uint8Array<ArrayBuffer>; contentType: string } {
+  const boundary = `----NexusCutBoundary${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  const encoder = new TextEncoder();
+  const crlf = encoder.encode('\r\n');
+  const chunks: Uint8Array[] = [];
+  const cleanHeader = (val: string) => val.replace(/[\r\n"]+/g, '_');
+
+  for (const entry of entries) {
+    if ('bytes' in entry) {
+      const header =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="${cleanHeader(entry.name)}"; filename="${cleanHeader(entry.filename)}"\r\n` +
+        `Content-Type: ${cleanHeader(entry.contentType || 'application/octet-stream')}\r\n\r\n`;
+      chunks.push(encoder.encode(header), entry.bytes, crlf);
+    } else {
+      const header =
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="${cleanHeader(entry.name)}"\r\n\r\n`;
+      chunks.push(encoder.encode(header), encoder.encode(entry.value), crlf);
+    }
+  }
+  chunks.push(encoder.encode(`--${boundary}--\r\n`));
+
+  let totalLength = 0;
+  for (const chunk of chunks) totalLength += chunk.byteLength;
+  const body = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return {
+    body,
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
 /**
  * iOS WebKit (Safari & Chrome on iOS) can silently truncate multipart FormData
- * bodies ("Unexpected end of form") when XMLHttpRequest streams a lazy photo-
- * library or IndexedDB File handle. Reading reasonable-sized files (<= 250 MB)
- * into an in-memory ArrayBuffer-backed File first eliminates the truncation and
- * detects evicted temp files before upload begins.
+ * bodies ("Unexpected end of form" / Content-Length: 0) when XMLHttpRequest
+ * streams a File or Blob inside FormData. Reading files <= 200 MB into raw
+ * Uint8Array bytes lets us send a manual multipart Uint8Array that bypasses
+ * WKWebView's broken FormData serializer entirely and detects evicted temp
+ * files before upload begins.
  */
-async function prepareUploadFile(
+async function prepareUploadAsset(
   file: File | undefined,
   fallbackUrl: string | undefined,
   label: string,
   fallbackMime: string,
-): Promise<File> {
-  const MAX_IN_MEMORY_BYTES = 250 * 1024 * 1024;
+): Promise<PreparedUploadAsset> {
+  const MAX_IN_MEMORY_BYTES = 200 * 1024 * 1024;
+  const safeName = (file?.name || label || 'media').replace(/[^\w.\- ]+/g, '_');
+  const mime = file?.type || fallbackMime;
+
   if (file && file.size > MAX_IN_MEMORY_BYTES) {
-    return file;
+    return { filename: safeName, mime, file };
   }
 
-  let bytes: ArrayBuffer | null = null;
+  let buffer: ArrayBuffer | null = null;
   if (file) {
     try {
-      bytes = await file.arrayBuffer();
+      buffer = await file.arrayBuffer();
     } catch {
-      bytes = null;
+      buffer = null;
     }
   }
 
-  if ((!bytes || bytes.byteLength === 0) && fallbackUrl && fallbackUrl.startsWith('blob:')) {
+  if ((!buffer || buffer.byteLength === 0) && fallbackUrl && fallbackUrl.startsWith('blob:')) {
     try {
       const resp = await fetch(fallbackUrl);
       if (resp.ok) {
-        bytes = await resp.arrayBuffer();
+        buffer = await resp.arrayBuffer();
       }
     } catch {
-      bytes = null;
+      buffer = null;
     }
   }
 
-  if (!bytes || bytes.byteLength === 0) {
+  if (!buffer || buffer.byteLength === 0) {
     throw new Error(
       `Your browser cleared the temporary file for “${label}”. Re-import it in Media (your timeline and voiceover will stay intact), then export again.`
     );
   }
 
-  const safeName = (file?.name || label || 'media').replace(/[^\w.\- ]+/g, '_');
-  const mime = file?.type || fallbackMime;
-  return new File([bytes], safeName, { type: mime });
+  return {
+    filename: safeName,
+    mime,
+    bytes: new Uint8Array(buffer),
+  };
 }
 
 function ResponsiveCanvas({ mobile }: { mobile: boolean }) {
@@ -470,7 +534,32 @@ export default function VideoEditor() {
       if (!videoTrack || videoTrack.segments.length === 0) throw new Error("No video to export");
       
       // Collect unique video sources used in the main track
+      const iosClient = isIOSBrowser();
       const formData = new FormData();
+      const multipartEntries: MultipartEntry[] = [];
+      let canUseRawMultipart = true;
+      let rawBytesTotal = 0;
+      const MAX_RAW_MULTIPART_BYTES = 200 * 1024 * 1024;
+
+      const appendField = (name: string, value: string) => {
+        if (!iosClient) formData.append(name, value);
+        multipartEntries.push({ name, value });
+      };
+
+      const appendAsset = (name: string, asset: PreparedUploadAsset) => {
+        if (asset.bytes && rawBytesTotal + asset.bytes.byteLength <= MAX_RAW_MULTIPART_BYTES) {
+          rawBytesTotal += asset.bytes.byteLength;
+          multipartEntries.push({ name, filename: asset.filename, contentType: asset.mime, bytes: asset.bytes });
+          if (!iosClient) {
+            formData.append(name, new File([new Uint8Array(asset.bytes)], asset.filename, { type: asset.mime }), asset.filename);
+          }
+        } else {
+          canUseRawMultipart = false;
+          const fallbackFile = asset.file || new File([new Uint8Array(asset.bytes || new Uint8Array(0))], asset.filename, { type: asset.mime });
+          formData.append(name, fallbackFile, asset.filename);
+        }
+      };
+
       const uniqueVideoUrls = Array.from(new Set(videoTrack.segments.map(s => s.src).filter((src): src is string => src !== undefined)));
       const videoFilesMap = new Map<string, number>();
 
@@ -485,9 +574,9 @@ export default function VideoEditor() {
         if (!mediaItem || !mediaItem.file) {
           throw new Error(`The original file for “${sourceSegment?.name || 'this video'}” is not available on this device. Please import it again, then export.`);
         }
-        let uploadVideo: File;
+        let uploadVideo: PreparedUploadAsset;
         try {
-          uploadVideo = await prepareUploadFile(mediaItem.file, mediaItem.url || url, sourceSegment?.name || mediaItem.name || 'video.mp4', 'video/mp4');
+          uploadVideo = await prepareUploadAsset(mediaItem.file, mediaItem.url || url, sourceSegment?.name || mediaItem.name || 'video.mp4', 'video/mp4');
           if (exportRunIdRef.current !== runId) return;
         } catch (prepErr) {
           // Drop the dead File reference so re-picking the video in Add Media
@@ -495,7 +584,7 @@ export default function VideoEditor() {
           state.setMediaLibrary(state.mediaLibrary.map((m) => (m.id === mediaItem.id ? { ...m, file: undefined } : m)));
           throw prepErr;
         }
-        formData.append(`videoFile_${index}`, uploadVideo, uploadVideo.name);
+        appendAsset(`videoFile_${index}`, uploadVideo);
         videoFilesMap.set(url, index);
       }
       
@@ -508,11 +597,11 @@ export default function VideoEditor() {
         volume: s.volume !== undefined ? s.volume : 1.0,
         fileIndex: s.src ? videoFilesMap.get(s.src) : undefined
       }));
-      formData.append('activeSegments', JSON.stringify(activeSegments));
-      formData.append('applyBrandLogo', brandLogoEnabled ? 'true' : 'false');
-      formData.append('brandLogoPosition', brandLogoPosition);
-      formData.append('brandLogoSize', String(brandLogoSize));
-      formData.append('brandLogoOpacity', String(brandLogoOpacity));
+      appendField('activeSegments', JSON.stringify(activeSegments));
+      appendField('applyBrandLogo', brandLogoEnabled ? 'true' : 'false');
+      appendField('brandLogoPosition', brandLogoPosition);
+      appendField('brandLogoSize', String(brandLogoSize));
+      appendField('brandLogoOpacity', String(brandLogoOpacity));
 
       const textTracks = state.tracks.filter(t => t.type === 'text' && !t.isHidden);
       const textTrack = textTracks.find(t => t.id === 'text-1');
@@ -543,13 +632,13 @@ export default function VideoEditor() {
         // projects made before title layers were given explicit names.
         isTitle: s.name !== 'Caption'
       })));
-      formData.append('captions', JSON.stringify(captions));
+      appendField('captions', JSON.stringify(captions));
 
       const firstCaption = textTrack?.segments.find(s => s.name === 'Caption');
       if (firstCaption) {
-        formData.append('captionFont', firstCaption.fontFamily || 'Roboto-Black');
-        formData.append('captionSize', (firstCaption.fontSize || 48).toString());
-        formData.append('captionColor', firstCaption.color || '#FFFF00');
+        appendField('captionFont', firstCaption.fontFamily || 'Roboto-Black');
+        appendField('captionSize', (firstCaption.fontSize || 48).toString());
+        appendField('captionColor', firstCaption.color || '#FFFF00');
       }
 
       const audioFilesMap = new Map<string, number>();
@@ -564,9 +653,9 @@ export default function VideoEditor() {
           let fileIndex = audioFilesMap.get(s.src);
           if (fileIndex === undefined) {
             fileIndex = audioFilesMap.size;
-            const uploadAudio = await prepareUploadFile(mediaItem.file, mediaItem.url || s.src, s.name || mediaItem.name || 'voiceover.wav', 'audio/wav');
+            const uploadAudio = await prepareUploadAsset(mediaItem.file, mediaItem.url || s.src, s.name || mediaItem.name || 'voiceover.wav', 'audio/wav');
             if (exportRunIdRef.current !== runId) return;
-            formData.append(`audioFile_${fileIndex}`, uploadAudio, uploadAudio.name);
+            appendAsset(`audioFile_${fileIndex}`, uploadAudio);
             audioFilesMap.set(s.src, fileIndex);
           }
           audioFx.push({
@@ -588,17 +677,17 @@ export default function VideoEditor() {
           });
         }
       }
-      formData.append('audioFx', JSON.stringify(audioFx));
+      appendField('audioFx', JSON.stringify(audioFx));
 
       // Fast exports use about one quarter as many pixels as 1080p, making
       // them much friendlier to the entry-level render server.
       const dimensions = exportQuality === 'fast'
         ? aspectRatio === '16:9' ? ['960', '540'] : aspectRatio === '1:1' ? ['540', '540'] : ['540', '960']
         : aspectRatio === '16:9' ? ['1920', '1080'] : aspectRatio === '1:1' ? ['1080', '1080'] : ['1080', '1920'];
-      formData.append('vw', dimensions[0]);
-      formData.append('vh', dimensions[1]);
-      formData.append('exportQuality', exportQuality);
-      formData.append('framingMode', frameMode);
+      appendField('vw', dimensions[0]);
+      appendField('vh', dimensions[1]);
+      appendField('exportQuality', exportQuality);
+      appendField('framingMode', frameMode);
 
       trackEvent('export_started', {
         quality: exportQuality,
@@ -611,10 +700,7 @@ export default function VideoEditor() {
       if (exportRunIdRef.current !== runId) return;
       setExportStatus('Uploading your original video…');
 
-      // Fetch does not expose upload progress. Use XMLHttpRequest only for
-      // this submission so creators can see a large phone original moving to
-      // the server before it enters the render queue.
-      const submission = await new Promise<{ ok: boolean; status: number; data: ExportSubmission }>((resolve, reject) => {
+      const sendExportRequest = (useRawUint8Array: boolean) => new Promise<{ ok: boolean; status: number; data: ExportSubmission }>((resolve, reject) => {
         if (exportRunIdRef.current !== runId) {
           reject(new Error('Export cancelled.'));
           return;
@@ -643,8 +729,42 @@ export default function VideoEditor() {
           try { data = JSON.parse(request.responseText || '{}') as ExportSubmission; } catch {}
           resolve({ ok: request.status >= 200 && request.status < 300, status: request.status, data });
         };
-        request.send(formData);
+
+        if (useRawUint8Array) {
+          const { body, contentType } = buildMultipartPayload(multipartEntries);
+          request.setRequestHeader('Content-Type', contentType);
+          request.send(body);
+        } else {
+          // If an iOS device fell back to FormData (>200 MB), populate any entries
+          // that were deferred during collection.
+          if (iosClient) {
+            for (const entry of multipartEntries) {
+              if ('bytes' in entry) {
+                formData.append(entry.name, new File([new Uint8Array(entry.bytes)], entry.filename, { type: entry.contentType }), entry.filename);
+              } else {
+                formData.append(entry.name, entry.value);
+              }
+            }
+          }
+          request.send(formData);
+        }
       });
+
+      // Fetch does not expose upload progress. Use XMLHttpRequest only for
+      // this submission so creators can see a large phone original moving to
+      // the server before it enters the render queue.
+      // On iOS Chrome/Safari (WKWebView), send a raw Uint8Array multipart body
+      // to bypass WebKit's FormData+File Content-Length: 0 bug.
+      const preferRawMultipart = canUseRawMultipart && isIOSBrowser();
+      let submission = await sendExportRequest(preferRawMultipart);
+      if (
+        !submission.ok &&
+        !preferRawMultipart &&
+        canUseRawMultipart &&
+        (submission.data?.code === 'EMPTY_UPLOAD' || /unexpected end of form/i.test(submission.data?.error || ''))
+      ) {
+        submission = await sendExportRequest(true);
+      }
 
       if (exportRunIdRef.current !== runId) return;
 
