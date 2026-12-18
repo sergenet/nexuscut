@@ -170,6 +170,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   exportRateState.set(ip, recentHits);
 
   try {
+    const reqContentType = String(req.headers['content-type'] || '').toLowerCase();
     if (req.headers['content-length'] === '0') {
       console.error('Export upload rejected: Content-Length is 0', {
         contentType: req.headers['content-type'],
@@ -180,8 +181,53 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         error: 'Your browser sent an empty upload. Please refresh the page and try exporting again.',
       });
     }
-    
-    const data = await new Promise<UploadedForm>((resolve, reject) => {
+
+    let data: UploadedForm;
+    if (reqContentType.includes('application/json')) {
+      const rawBody = await new Promise<string>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const maxJsonBytes = 12 * 1024 * 1024;
+        req.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > maxJsonBytes) {
+            reject(new Error('Export metadata payload is too large.'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        req.on('end', () => resolve(Buffer.concat(chunks, total).toString('utf8')));
+        req.on('aborted', () => reject(new Error('Export submission was interrupted before finishing.')));
+        req.on('error', reject);
+      });
+
+      const parsed = JSON.parse(rawBody || '{}') as {
+        fields?: Record<string, string>;
+        uploadedFiles?: Record<string, string>;
+      };
+      const fields: Record<string, string> = {};
+      if (parsed.fields && typeof parsed.fields === 'object') {
+        for (const [k, v] of Object.entries(parsed.fields)) {
+          if (typeof v === 'string') fields[k] = v;
+        }
+      }
+      const files: Record<string, string[]> = {};
+      if (parsed.uploadedFiles && typeof parsed.uploadedFiles === 'object') {
+        for (const [fieldName, uploadId] of Object.entries(parsed.uploadedFiles)) {
+          if (typeof uploadId !== 'string' || !UUID_RE.test(uploadId)) {
+            return res.status(400).json({ error: 'Invalid uploaded media reference.' });
+          }
+          const safeField = String(fieldName).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+          const stagedPath = path.join(os.tmpdir(), `nexuscut-upload-${uploadId}`);
+          if (!fs.existsSync(stagedPath)) {
+            return res.status(400).json({ error: 'Uploaded video expired before rendering started. Please try exporting again.' });
+          }
+          files[safeField] = [stagedPath];
+        }
+      }
+      data = { fields, files };
+    } else {
+    data = await new Promise<UploadedForm>((resolve, reject) => {
       // Caption-heavy projects can legitimately exceed Busboy's 1 MB default
       // for an individual text field.  The old default truncated `captions`,
       // which then failed JSON.parse during export.
@@ -243,6 +289,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       busboy.on('error', fail);
       req.pipe(busboy);
     });
+    }
 
     const formData = {
       has: (name: string) => data.fields[name] !== undefined || data.files[name] !== undefined,

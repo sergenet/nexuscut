@@ -26,117 +26,153 @@ type SavedProject = { version?: number; tracks?: Track[]; growthOptions?: SavedG
 type AccountSummary = { authenticated: boolean; email: string | null; planTier: string };
 const getErrorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-type PreparedUploadAsset = {
-  filename: string;
-  mime: string;
-  bytes?: Uint8Array;
-  file?: File;
+type QueuedUploadFile = {
+  fieldName: string;
+  label: string;
+  blob: Blob;
 };
 
-type MultipartEntry =
-  | { name: string; value: string }
-  | { name: string; filename: string; contentType: string; bytes: Uint8Array };
-
-function isIOSBrowser(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function makeUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 }
 
 /**
- * Serialize multipart/form-data directly into a contiguous Uint8Array so iOS
- * Chrome/Safari (WKWebView) never hits the FormData+Blob Content-Length: 0 bug.
+ * Verify that the File/Blob handle is still readable before uploading (iOS
+ * WebKit can evict temporary photo-library handles mid-session). Only reads a
+ * 64-byte probe so large 4K videos never blow up iPhone RAM.
  */
-function buildMultipartPayload(entries: MultipartEntry[]): { body: Uint8Array<ArrayBuffer>; contentType: string } {
-  const boundary = `----NexusCutBoundary${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
-  const encoder = new TextEncoder();
-  const crlf = encoder.encode('\r\n');
-  const chunks: Uint8Array[] = [];
-  const cleanHeader = (val: string) => val.replace(/[\r\n"]+/g, '_');
-
-  for (const entry of entries) {
-    if ('bytes' in entry) {
-      const header =
-        `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="${cleanHeader(entry.name)}"; filename="${cleanHeader(entry.filename)}"\r\n` +
-        `Content-Type: ${cleanHeader(entry.contentType || 'application/octet-stream')}\r\n\r\n`;
-      chunks.push(encoder.encode(header), entry.bytes, crlf);
-    } else {
-      const header =
-        `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="${cleanHeader(entry.name)}"\r\n\r\n`;
-      chunks.push(encoder.encode(header), encoder.encode(entry.value), crlf);
-    }
-  }
-  chunks.push(encoder.encode(`--${boundary}--\r\n`));
-
-  let totalLength = 0;
-  for (const chunk of chunks) totalLength += chunk.byteLength;
-  const body = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return {
-    body,
-    contentType: `multipart/form-data; boundary=${boundary}`,
-  };
-}
-
-/**
- * iOS WebKit (Safari & Chrome on iOS) can silently truncate multipart FormData
- * bodies ("Unexpected end of form" / Content-Length: 0) when XMLHttpRequest
- * streams a File or Blob inside FormData. Reading files <= 200 MB into raw
- * Uint8Array bytes lets us send a manual multipart Uint8Array that bypasses
- * WKWebView's broken FormData serializer entirely and detects evicted temp
- * files before upload begins.
- */
-async function prepareUploadAsset(
+async function resolveReadableBlob(
   file: File | undefined,
   fallbackUrl: string | undefined,
   label: string,
-  fallbackMime: string,
-): Promise<PreparedUploadAsset> {
-  const MAX_IN_MEMORY_BYTES = 200 * 1024 * 1024;
-  const safeName = (file?.name || label || 'media').replace(/[^\w.\- ]+/g, '_');
-  const mime = file?.type || fallbackMime;
-
-  if (file && file.size > MAX_IN_MEMORY_BYTES) {
-    return { filename: safeName, mime, file };
-  }
-
-  let buffer: ArrayBuffer | null = null;
-  if (file) {
+): Promise<Blob> {
+  if (file && file.size > 0) {
     try {
-      buffer = await file.arrayBuffer();
+      const probe = await file.slice(0, Math.min(64, file.size)).arrayBuffer();
+      if (probe.byteLength > 0) {
+        return file;
+      }
     } catch {
-      buffer = null;
+      // Fall through to blob: URL recovery
     }
   }
 
-  if ((!buffer || buffer.byteLength === 0) && fallbackUrl && fallbackUrl.startsWith('blob:')) {
+  if (fallbackUrl && fallbackUrl.startsWith('blob:')) {
     try {
       const resp = await fetch(fallbackUrl);
       if (resp.ok) {
-        buffer = await resp.arrayBuffer();
+        const fetched = await resp.blob();
+        if (fetched.size > 0) {
+          return fetched;
+        }
       }
     } catch {
-      buffer = null;
+      // Fall through to error
     }
   }
 
-  if (!buffer || buffer.byteLength === 0) {
-    throw new Error(
-      `Your browser cleared the temporary file for “${label}”. Re-import it in Media (your timeline and voiceover will stay intact), then export again.`
-    );
+  throw new Error(
+    `Your browser cleared the temporary file for “${label}”. Re-import it in Media (your timeline and voiceover will stay intact), then export again.`
+  );
+}
+
+const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB raw binary slices
+
+async function uploadBlobInChunks(
+  blob: Blob,
+  label: string,
+  registerXhr: (xhr: XMLHttpRequest | null) => void,
+  isCancelled: () => boolean,
+  onChunkProgress: (bytesInThisFile: number) => void,
+): Promise<string> {
+  const uploadId = makeUuid();
+  const totalBytes = blob.size;
+  const totalChunks = Math.max(1, Math.ceil(totalBytes / UPLOAD_CHUNK_BYTES));
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    if (isCancelled()) throw new Error('Export cancelled.');
+    const start = chunkIndex * UPLOAD_CHUNK_BYTES;
+    const end = Math.min(totalBytes, start + UPLOAD_CHUNK_BYTES);
+    let chunkBytes: Uint8Array<ArrayBuffer>;
+    try {
+      const buf = await blob.slice(start, end).arrayBuffer();
+      if (buf.byteLength === 0) {
+        throw new Error('empty slice');
+      }
+      chunkBytes = new Uint8Array(buf);
+    } catch {
+      throw new Error(
+        `Your browser cleared the temporary file for “${label}”. Re-import it in Media (your timeline and voiceover will stay intact), then export again.`
+      );
+    }
+
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (isCancelled()) throw new Error('Export cancelled.');
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', '/api/export/chunk');
+          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+          xhr.setRequestHeader('X-Upload-Id', uploadId);
+          xhr.setRequestHeader('X-Chunk-Index', String(chunkIndex));
+          xhr.setRequestHeader('X-Total-Chunks', String(totalChunks));
+          registerXhr(xhr);
+
+          xhr.upload.onprogress = (event) => {
+            if (isCancelled() || !event.lengthComputable) return;
+            onChunkProgress(Math.min(totalBytes, start + event.loaded));
+          };
+          xhr.onerror = () => {
+            registerXhr(null);
+            reject(new Error('The video upload was interrupted. Check your connection and try again.'));
+          };
+          xhr.onabort = () => {
+            registerXhr(null);
+            reject(new Error('The video upload was cancelled before it reached the export server.'));
+          };
+          xhr.onload = () => {
+            registerXhr(null);
+            if (xhr.status >= 200 && xhr.status < 300) {
+              onChunkProgress(end);
+              resolve();
+              return;
+            }
+            let msg = `Upload chunk failed (${xhr.status})`;
+            try {
+              const parsed = JSON.parse(xhr.responseText || '{}') as { error?: string };
+              if (parsed.error) msg = parsed.error;
+            } catch {}
+            if (xhr.status === 413) {
+              msg = 'This original video is larger than the 1 GB upload limit. Please export a smaller source file, then try again.';
+            }
+            reject(new Error(msg));
+          };
+          xhr.send(chunkBytes);
+        });
+        lastError = null;
+        break;
+      } catch (err: unknown) {
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        lastError = errorObj;
+        // Do not retry cancellations or 1 GB limit errors
+        if (isCancelled() || /cancelled|1 GB/i.test(errorObj.message) || attempt === 2) {
+          throw errorObj;
+        }
+        await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)));
+      }
+    }
+    if (lastError) throw lastError;
   }
 
-  return {
-    filename: safeName,
-    mime,
-    bytes: new Uint8Array(buffer),
-  };
+  return uploadId;
 }
 
 function ResponsiveCanvas({ mobile }: { mobile: boolean }) {
@@ -533,32 +569,11 @@ export default function VideoEditor() {
       const videoTrack = state.tracks.find(t => t.id === 'video-1' && !t.isHidden);
       if (!videoTrack || videoTrack.segments.length === 0) throw new Error("No video to export");
       
-      // Collect unique video sources used in the main track
-      const iosClient = isIOSBrowser();
-      const formData = new FormData();
-      const multipartEntries: MultipartEntry[] = [];
-      let canUseRawMultipart = true;
-      let rawBytesTotal = 0;
-      const MAX_RAW_MULTIPART_BYTES = 200 * 1024 * 1024;
-
-      const appendField = (name: string, value: string) => {
-        if (!iosClient) formData.append(name, value);
-        multipartEntries.push({ name, value });
-      };
-
-      const appendAsset = (name: string, asset: PreparedUploadAsset) => {
-        if (asset.bytes && rawBytesTotal + asset.bytes.byteLength <= MAX_RAW_MULTIPART_BYTES) {
-          rawBytesTotal += asset.bytes.byteLength;
-          multipartEntries.push({ name, filename: asset.filename, contentType: asset.mime, bytes: asset.bytes });
-          if (!iosClient) {
-            formData.append(name, new File([new Uint8Array(asset.bytes)], asset.filename, { type: asset.mime }), asset.filename);
-          }
-        } else {
-          canUseRawMultipart = false;
-          const fallbackFile = asset.file || new File([new Uint8Array(asset.bytes || new Uint8Array(0))], asset.filename, { type: asset.mime });
-          formData.append(name, fallbackFile, asset.filename);
-        }
-      };
+      // Collect unique video & audio sources for chunked raw binary upload.
+      // Uploading 4 MB Uint8Array chunks avoids iOS Chrome/Safari's FormData
+      // Content-Length: 0 bug and handles large 4K phone videos without OOM.
+      const fields: Record<string, string> = {};
+      const queuedUploads: QueuedUploadFile[] = [];
 
       const uniqueVideoUrls = Array.from(new Set(videoTrack.segments.map(s => s.src).filter((src): src is string => src !== undefined)));
       const videoFilesMap = new Map<string, number>();
@@ -574,9 +589,10 @@ export default function VideoEditor() {
         if (!mediaItem || !mediaItem.file) {
           throw new Error(`The original file for “${sourceSegment?.name || 'this video'}” is not available on this device. Please import it again, then export.`);
         }
-        let uploadVideo: PreparedUploadAsset;
+        const label = sourceSegment?.name || mediaItem.name || 'video.mp4';
+        let readableBlob: Blob;
         try {
-          uploadVideo = await prepareUploadAsset(mediaItem.file, mediaItem.url || url, sourceSegment?.name || mediaItem.name || 'video.mp4', 'video/mp4');
+          readableBlob = await resolveReadableBlob(mediaItem.file, mediaItem.url || url, label);
           if (exportRunIdRef.current !== runId) return;
         } catch (prepErr) {
           // Drop the dead File reference so re-picking the video in Add Media
@@ -584,7 +600,7 @@ export default function VideoEditor() {
           state.setMediaLibrary(state.mediaLibrary.map((m) => (m.id === mediaItem.id ? { ...m, file: undefined } : m)));
           throw prepErr;
         }
-        appendAsset(`videoFile_${index}`, uploadVideo);
+        queuedUploads.push({ fieldName: `videoFile_${index}`, label, blob: readableBlob });
         videoFilesMap.set(url, index);
       }
       
@@ -597,11 +613,11 @@ export default function VideoEditor() {
         volume: s.volume !== undefined ? s.volume : 1.0,
         fileIndex: s.src ? videoFilesMap.get(s.src) : undefined
       }));
-      appendField('activeSegments', JSON.stringify(activeSegments));
-      appendField('applyBrandLogo', brandLogoEnabled ? 'true' : 'false');
-      appendField('brandLogoPosition', brandLogoPosition);
-      appendField('brandLogoSize', String(brandLogoSize));
-      appendField('brandLogoOpacity', String(brandLogoOpacity));
+      fields.activeSegments = JSON.stringify(activeSegments);
+      fields.applyBrandLogo = brandLogoEnabled ? 'true' : 'false';
+      fields.brandLogoPosition = brandLogoPosition;
+      fields.brandLogoSize = String(brandLogoSize);
+      fields.brandLogoOpacity = String(brandLogoOpacity);
 
       const textTracks = state.tracks.filter(t => t.type === 'text' && !t.isHidden);
       const textTrack = textTracks.find(t => t.id === 'text-1');
@@ -632,13 +648,13 @@ export default function VideoEditor() {
         // projects made before title layers were given explicit names.
         isTitle: s.name !== 'Caption'
       })));
-      appendField('captions', JSON.stringify(captions));
+      fields.captions = JSON.stringify(captions);
 
       const firstCaption = textTrack?.segments.find(s => s.name === 'Caption');
       if (firstCaption) {
-        appendField('captionFont', firstCaption.fontFamily || 'Roboto-Black');
-        appendField('captionSize', (firstCaption.fontSize || 48).toString());
-        appendField('captionColor', firstCaption.color || '#FFFF00');
+        fields.captionFont = firstCaption.fontFamily || 'Roboto-Black';
+        fields.captionSize = (firstCaption.fontSize || 48).toString();
+        fields.captionColor = firstCaption.color || '#FFFF00';
       }
 
       const audioFilesMap = new Map<string, number>();
@@ -653,9 +669,10 @@ export default function VideoEditor() {
           let fileIndex = audioFilesMap.get(s.src);
           if (fileIndex === undefined) {
             fileIndex = audioFilesMap.size;
-            const uploadAudio = await prepareUploadAsset(mediaItem.file, mediaItem.url || s.src, s.name || mediaItem.name || 'voiceover.wav', 'audio/wav');
+            const audioLabel = s.name || mediaItem.name || 'voiceover.wav';
+            const readableAudio = await resolveReadableBlob(mediaItem.file, mediaItem.url || s.src, audioLabel);
             if (exportRunIdRef.current !== runId) return;
-            appendAsset(`audioFile_${fileIndex}`, uploadAudio);
+            queuedUploads.push({ fieldName: `audioFile_${fileIndex}`, label: audioLabel, blob: readableAudio });
             audioFilesMap.set(s.src, fileIndex);
           }
           audioFx.push({
@@ -677,17 +694,17 @@ export default function VideoEditor() {
           });
         }
       }
-      appendField('audioFx', JSON.stringify(audioFx));
+      fields.audioFx = JSON.stringify(audioFx);
 
       // Fast exports use about one quarter as many pixels as 1080p, making
       // them much friendlier to the entry-level render server.
       const dimensions = exportQuality === 'fast'
         ? aspectRatio === '16:9' ? ['960', '540'] : aspectRatio === '1:1' ? ['540', '540'] : ['540', '960']
         : aspectRatio === '16:9' ? ['1920', '1080'] : aspectRatio === '1:1' ? ['1080', '1080'] : ['1080', '1920'];
-      appendField('vw', dimensions[0]);
-      appendField('vh', dimensions[1]);
-      appendField('exportQuality', exportQuality);
-      appendField('framingMode', frameMode);
+      fields.vw = dimensions[0];
+      fields.vh = dimensions[1];
+      fields.exportQuality = exportQuality;
+      fields.framingMode = frameMode;
 
       trackEvent('export_started', {
         quality: exportQuality,
@@ -700,71 +717,41 @@ export default function VideoEditor() {
       if (exportRunIdRef.current !== runId) return;
       setExportStatus('Uploading your original video…');
 
-      const sendExportRequest = (useRawUint8Array: boolean) => new Promise<{ ok: boolean; status: number; data: ExportSubmission }>((resolve, reject) => {
-        if (exportRunIdRef.current !== runId) {
-          reject(new Error('Export cancelled.'));
-          return;
-        }
-        const request = new XMLHttpRequest();
-        request.open('POST', '/api/export');
-        activeUploadRef.current = request;
-        request.upload.onprogress = (event) => {
-          if (exportRunIdRef.current !== runId || !event.lengthComputable) return;
-          const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
-          const uploadedMb = (event.loaded / (1024 * 1024)).toFixed(1);
-          const totalMb = (event.total / (1024 * 1024)).toFixed(1);
-          setExportStatus(`Uploading your original video — ${percent}% (${uploadedMb} MB of ${totalMb} MB)…`);
-        };
-        request.onerror = () => {
-          activeUploadRef.current = null;
-          reject(new Error('The video upload was interrupted. Check your connection and try again.'));
-        };
-        request.onabort = () => {
-          activeUploadRef.current = null;
-          reject(new Error('The video upload was cancelled before it reached the export server.'));
-        };
-        request.onload = () => {
-          activeUploadRef.current = null;
-          let data: ExportSubmission = {};
-          try { data = JSON.parse(request.responseText || '{}') as ExportSubmission; } catch {}
-          resolve({ ok: request.status >= 200 && request.status < 300, status: request.status, data });
-        };
+      const totalUploadBytes = queuedUploads.reduce((sum, item) => sum + item.blob.size, 0);
+      let completedUploadBytes = 0;
+      const uploadedFiles: Record<string, string> = {};
 
-        if (useRawUint8Array) {
-          const { body, contentType } = buildMultipartPayload(multipartEntries);
-          request.setRequestHeader('Content-Type', contentType);
-          request.send(body);
-        } else {
-          // If an iOS device fell back to FormData (>200 MB), populate any entries
-          // that were deferred during collection.
-          if (iosClient) {
-            for (const entry of multipartEntries) {
-              if ('bytes' in entry) {
-                formData.append(entry.name, new File([new Uint8Array(entry.bytes)], entry.filename, { type: entry.contentType }), entry.filename);
-              } else {
-                formData.append(entry.name, entry.value);
-              }
-            }
-          }
-          request.send(formData);
-        }
-      });
-
-      // Fetch does not expose upload progress. Use XMLHttpRequest only for
-      // this submission so creators can see a large phone original moving to
-      // the server before it enters the render queue.
-      // On iOS Chrome/Safari (WKWebView), send a raw Uint8Array multipart body
-      // to bypass WebKit's FormData+File Content-Length: 0 bug.
-      const preferRawMultipart = canUseRawMultipart && isIOSBrowser();
-      let submission = await sendExportRequest(preferRawMultipart);
-      if (
-        !submission.ok &&
-        !preferRawMultipart &&
-        canUseRawMultipart &&
-        (submission.data?.code === 'EMPTY_UPLOAD' || /unexpected end of form/i.test(submission.data?.error || ''))
-      ) {
-        submission = await sendExportRequest(true);
+      for (const item of queuedUploads) {
+        if (exportRunIdRef.current !== runId) return;
+        const uploadId = await uploadBlobInChunks(
+          item.blob,
+          item.label,
+          (xhr) => { activeUploadRef.current = xhr; },
+          () => exportRunIdRef.current !== runId,
+          (bytesInFile) => {
+            if (exportRunIdRef.current !== runId || totalUploadBytes <= 0) return;
+            const loaded = Math.min(totalUploadBytes, completedUploadBytes + bytesInFile);
+            const percent = Math.min(100, Math.round((loaded / totalUploadBytes) * 100));
+            const uploadedMb = (loaded / (1024 * 1024)).toFixed(1);
+            const totalMb = (totalUploadBytes / (1024 * 1024)).toFixed(1);
+            setExportStatus(`Uploading your original video — ${percent}% (${uploadedMb} MB of ${totalMb} MB)…`);
+          },
+        );
+        uploadedFiles[item.fieldName] = uploadId;
+        completedUploadBytes += item.blob.size;
       }
+
+      if (exportRunIdRef.current !== runId) return;
+      setExportStatus('Starting your video export…');
+
+      const submitResp = await fetch('/api/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields, uploadedFiles }),
+      });
+      let submitData: ExportSubmission = {};
+      try { submitData = (await submitResp.json()) as ExportSubmission; } catch {}
+      const submission = { ok: submitResp.ok, status: submitResp.status, data: submitData };
 
       if (exportRunIdRef.current !== runId) return;
 
