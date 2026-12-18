@@ -208,6 +208,7 @@ export default function VideoEditor() {
   const [showGrowthWizard, setShowGrowthWizard] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [completedDownloadUrl, setCompletedDownloadUrl] = useState<string | null>(null);
   const [exportQuality, setExportQuality] = useState<'fast' | 'high'>('fast');
   const [exportLimitReached, setExportLimitReached] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -563,6 +564,7 @@ export default function VideoEditor() {
     setIsExporting(true);
     // Start in a clear "Preparing" phase so the creator can cancel immediately
     // even while large clips are being read into FormData before upload opens.
+    setCompletedDownloadUrl(null);
     setExportStatus('Preparing your video for upload…');
     try {
       const state = useEditorStore.getState();
@@ -796,10 +798,12 @@ export default function VideoEditor() {
           
           if (statusData.status === 'completed') {
             statusAbortRef.current = null;
+            const downloadUrl = `/api/export/download?id=${encodeURIComponent(jobId)}`;
+            setCompletedDownloadUrl(downloadUrl);
             // Trigger download via the download endpoint
             const download = document.createElement('a');
-            download.href = `/api/export/download?id=${encodeURIComponent(jobId)}`;
-            download.download = '';
+            download.href = downloadUrl;
+            download.download = `nexuscut_export_${jobId}.mp4`;
             download.click();
             notify('Your video export is complete!', 'success');
             trackEvent('export_completed', { quality: exportQuality, aspect_ratio: aspectRatio });
@@ -1204,6 +1208,27 @@ export default function VideoEditor() {
             className="rounded-lg border border-red-400/50 bg-red-500/20 px-3 py-1 text-xs font-bold text-red-100 transition-colors hover:bg-red-500/35"
           >
             Cancel export
+          </button>
+        </div>
+      )}
+
+      {!isExporting && completedDownloadUrl && (
+        <div className="absolute left-1/2 top-16 z-50 flex w-[min(92%,34rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-3 rounded-xl border border-emerald-400/40 bg-emerald-950/95 px-4 py-3 text-center text-sm text-emerald-100 shadow-xl backdrop-blur" role="status">
+          <span className="font-medium">Your exported video is ready.</span>
+          <a
+            href={completedDownloadUrl}
+            download
+            className="rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-bold text-neutral-950 transition-colors hover:bg-emerald-400"
+          >
+            Download MP4
+          </a>
+          <button
+            type="button"
+            onClick={() => setCompletedDownloadUrl(null)}
+            className="rounded-lg p-1 text-emerald-300 hover:bg-emerald-900/60 hover:text-white"
+            aria-label="Dismiss download banner"
+          >
+            <X className="h-4 w-4" />
           </button>
         </div>
       )}
