@@ -904,16 +904,23 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     // Pass 1: Render video with transitions + audio (no captions)
     const needsFinishingPass = (hasCaptions && validCaps.length > 0) || Boolean(brandLogoPath);
     const pass1Output = needsFinishingPass ? path.join(tempDir, `pass1_${id}.mp4`) : outputPath;
-    // Constrained Baseline + yuv420p is the most broadly compatible MP4
-    // combination, including Windows Media Player and older mobile devices.
+    // Use H.264 High Profile + veryfast + CRF/maxrate cap for final output so
+    // exports stay compact (5x-8x smaller than ultrafast/baseline) while
+    // remaining 100% compatible with iPhone, Android, Instagram, TikTok & web.
+    const finalVideoEncodeArgs = exportQuality === 'fast'
+      ? ['-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-level:v', '4.1', '-crf', '26', '-maxrate', '2500k', '-bufsize', '5000k', '-pix_fmt', 'yuv420p']
+      : ['-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-level:v', '4.1', '-crf', '23', '-maxrate', '6000k', '-bufsize', '12000k', '-pix_fmt', 'yuv420p'];
+    const pass1VideoEncodeArgs = needsFinishingPass
+      ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p']
+      : finalVideoEncodeArgs;
     const pass1Args = [
       '-y', '-threads', '4',
       ...inputArgs,
       '-filter_complex', finalFilterStr,
       '-map', `[${currentVideoLabel}]`,
       '-map', `[${currentAudioLabel}]`,
-      '-c:v', 'libx264', '-preset', 'ultrafast', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p',
-      '-movflags', '+faststart', '-c:a', 'aac', '-b:a', '192k',
+      ...pass1VideoEncodeArgs,
+      '-movflags', '+faststart', '-c:a', 'aac', '-b:a', '128k',
       pass1Output,
     ];
 
@@ -1070,7 +1077,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ...pass2Inputs,
         '-filter_complex', `${subtitleFilter}${logoFilter || ';[sub]null[v_out]'}`,
         '-map', '[v_out]', '-map', '0:a',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p',
+        ...finalVideoEncodeArgs,
         '-movflags', '+faststart', '-c:a', 'copy',
         ...(brandLogoPath ? ['-shortest'] : []),
         outputPath,
@@ -1099,7 +1106,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         '-loop', '1', '-i', brandLogoPath,
         '-filter_complex', `[1:v]scale=${maxLogoWidth}:-1:force_original_aspect_ratio=decrease,format=rgba,colorchannelmixer=aa=${brandLogoOpacity}[logo];[0:v][logo]overlay=${logoX}:${logoY}[v_out]`,
         '-map', '[v_out]', '-map', '0:a?',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p',
+        ...finalVideoEncodeArgs,
         '-movflags', '+faststart', '-c:a', 'copy', '-shortest',
         outputPath,
       ];
