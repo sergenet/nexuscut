@@ -12,6 +12,7 @@ import sys
 import paramiko
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -47,6 +48,104 @@ DEPLOYED_PATHS = [
     "prisma/schema.prisma",
     *DEPLOYED_STATIC_ASSETS,
 ]
+
+# Brand-kit and public static assets that the archive above deliberately leaves
+# out, but which the live /brand page and its download links need. They used to
+# be copied to the server by hand, and Next only indexes public/ when it starts,
+# so new files 404ed until a separate PM2 restart. Syncing them here (step 4a,
+# before the restart that already follows the build) makes a refreshed brand
+# kit go live in the same `python deploy_vps_update.py` run.
+#
+# Paths are relative to this file. Directories are walked recursively; the
+# ignore list keeps heavy or generated folders (public/assets/node_modules)
+# out of the upload. The zip is gitignored, so it is read from the working tree.
+PUBLIC_SYNC_PATHS = [
+    "public/NexusCut-Brand-Kit.zip",
+    "public/brand-kit.pdf",
+    "public/brand-kit-temp",
+    "public/assets",
+]
+SYNC_IGNORED_DIRS = {"node_modules"}
+# Directories that are a pure mirror of local content: files present on the
+# server but gone locally (an old renamed mockup) are deleted after upload.
+SYNC_PRUNED_DIRS = ["public/brand-kit-temp"]
+
+
+def collect_sync_files():
+    """Return [(local_path, workspace_relative_posix_path)] for step 4a."""
+    entries = []
+    for rel in PUBLIC_SYNC_PATHS:
+        local = BASE_DIR / rel
+        if local.is_file():
+            entries.append((local, rel))
+        elif local.is_dir():
+            for path in sorted(local.rglob("*")):
+                if not path.is_file():
+                    continue
+                parts = path.relative_to(local).parts
+                if any(part in SYNC_IGNORED_DIRS for part in parts):
+                    continue
+                entries.append((path, path.relative_to(BASE_DIR).as_posix()))
+        else:
+            print(f"   WARNING: {rel} not found locally, skipping it")
+    return entries
+
+
+def sync_public_assets(ssh, entries):
+    """Upload `entries` to /var/www/nexuscut, prune stale mirrored files, verify."""
+    remote_root = "/var/www/nexuscut"
+    sftp = ssh.open_sftp()
+    uploaded = 0
+    total_bytes = 0
+    failures = []
+
+    # Create every remote directory in one shell call.
+    dirs = sorted({os.path.dirname(f"{remote_root}/{rel}") for _, rel in entries})
+    if dirs:
+        quoted = " ".join(f"'{d}'" for d in dirs)
+        stdin, stdout, stderr = ssh.exec_command(f"mkdir -p {quoted}")
+        if stdout.channel.recv_exit_status() != 0:
+            err = stderr.read().decode("utf-8", "replace").strip()
+            sftp.close()
+            return 0, 0, [f"mkdir failed: {err}"]
+
+    for local, rel in entries:
+        remote = f"{remote_root}/{rel}"
+        try:
+            sftp.put(str(local), remote)
+            size = local.stat().st_size
+            remote_size = sftp.stat(remote).st_size
+            if remote_size != size:
+                failures.append(f"{rel}: size mismatch (local {size}, remote {remote_size})")
+            else:
+                uploaded += 1
+                total_bytes += size
+        except Exception as exc:  # noqa: BLE001 - report and keep going
+            failures.append(f"{rel}: {exc}")
+    sftp.close()
+
+    # Remove stale files from mirrored directories only (never from public/assets).
+    for rel_dir in SYNC_PRUNED_DIRS:
+        local_dir = BASE_DIR / rel_dir
+        if not local_dir.is_dir():
+            continue
+        wanted = {rel for _, rel in entries if rel == rel_dir or rel.startswith(rel_dir + "/")}
+        cmd = f"cd {remote_root} && find '{rel_dir}' -type f 2>/dev/null"
+        stdin, stdout, stderr = ssh.exec_command(cmd)
+        remote_files = [
+            line.strip() for line in stdout.read().decode("utf-8", "replace").splitlines() if line.strip()
+        ]
+        stdout.channel.recv_exit_status()
+        stale = [rel for rel in remote_files if rel not in wanted]
+        if stale:
+            quoted = " ".join(f"'{remote_root}/{rel}'" for rel in stale)
+            stdin, stdout, stderr = ssh.exec_command(f"rm -f {quoted}")
+            if stdout.channel.recv_exit_status() == 0:
+                print(f"   Removed {len(stale)} stale file(s) from {rel_dir}: {', '.join(stale[:5])}")
+            else:
+                failures.append(f"prune {rel_dir} failed: {stderr.read().decode('utf-8', 'replace').strip()}")
+
+    return uploaded, total_bytes, failures
 
 
 def git(*args):
@@ -217,6 +316,17 @@ if exit_status != 0:
     exit(1)
 print("Extracted successfully!")
 
+print("4a. Syncing brand-kit and public static assets...")
+sync_entries = collect_sync_files()
+uploaded, uploaded_bytes, sync_failures = sync_public_assets(ssh, sync_entries)
+print(f"   Synced {uploaded}/{len(sync_entries)} files ({uploaded_bytes / (1024 * 1024):.2f} MB)")
+if sync_failures:
+    print("REFUSING TO CONTINUE: the public asset sync had failures:")
+    for failure in sync_failures:
+        print(f"   - {failure}")
+    ssh.close()
+    exit(1)
+
 print("4b. Backing up the database, regenerating the Prisma client and syncing the schema...")
 # Additive, nullable columns only: db push matches the checked-in schema without
 # touching existing rows. The copy is kept so a bad push can be undone by hand.
@@ -274,6 +384,18 @@ strip_left = stdout.read().decode().strip()
 stdout.channel.recv_exit_status()
 print(f"   env copies left in .next/standalone: {strip_left}")
 
+print("5c. Clearing the Next image optimizer cache...")
+# `/_next/image` caches conversions on disk keyed by the source URL, so a
+# replaced image with the same filename (the refreshed mockups in public/assets)
+# keeps serving the old placeholder branding after deploy even though the raw
+# file is new. Build and restart do not clear it; remove it before the restart.
+stdin, stdout, stderr = ssh.exec_command(
+    "cd /var/www/nexuscut && du -sh .next/cache/images 2>/dev/null; "
+    "rm -rf .next/cache/images && echo cleared"
+)
+print(stdout.read().decode('utf-8', 'replace').strip())
+stdout.channel.recv_exit_status()
+
 print("6. Restarting PM2 process...")
 stdin, stdout, stderr = ssh.exec_command("pm2 restart nexuscut && pm2 status")
 print(stdout.read().decode())
@@ -325,6 +447,32 @@ for asset_path in DEPLOYED_STATIC_ASSETS:
             print(f"{asset_url}: {r.status} {r.headers.get('Content-Type')} {size} bytes")
     except urllib.error.HTTPError as e:
         print(f"{asset_url}: HTTP {e.code}  <-- the homepage references this; visitors get a dead video")
+
+# The brand-kit files are uploaded by step 4a rather than the archive, so check
+# every one of them answers from the live site with the size just uploaded. A
+# stale or missing file here means a download link or a brand page image is
+# broken even though the code deployed fine.
+print("7c. Verifying synced brand-kit assets on the live site...")
+sync_mismatches = []
+for local, rel in sync_entries:
+    url_path = urllib.parse.quote(rel.split("public/", 1)[1])
+    asset_url = f"{LIVE_BASE_URL}/{url_path}"
+    expected = local.stat().st_size
+    req_sync = urllib.request.Request(asset_url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req_sync, timeout=15) as r:
+            length = r.headers.get("Content-Length")
+            if length is not None and int(length) != expected:
+                sync_mismatches.append(f"{asset_url}: live {length} bytes, local {expected}")
+    except urllib.error.HTTPError as e:
+        sync_mismatches.append(f"{asset_url}: HTTP {e.code}")
+if sync_mismatches:
+    print(f"   {len(sync_mismatches)} of {len(sync_entries)} synced assets did not verify:")
+    for mismatch in sync_mismatches[:20]:
+        print(f"   - {mismatch}")
+    print("   The code is live; re-run the asset sync or check the server's public/ folder.")
+    sys.exit(1)
+print(f"   All {len(sync_entries)} synced assets answered with the uploaded size.")
 
 req_pricing = urllib.request.Request(f"{LIVE_BASE_URL}/pricing", headers={"User-Agent": "Mozilla/5.0"})
 with urllib.request.urlopen(req_pricing, timeout=15) as r:

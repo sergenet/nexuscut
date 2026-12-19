@@ -45,7 +45,7 @@ export default async function ProLandingPage({ searchParams }: { searchParams: P
             </div>
             <p className="mt-4 text-sm text-neutral-400">Payment method required. $29/month after 7 days. Cancel before the trial ends to avoid a charge.</p>
           </div>
-          <div className="rounded-3xl border border-white/10 bg-gradient-to-br from-white/10 to-white/[0.02] p-2 shadow-2xl shadow-indigo-950/50"><Image src="/assets/desktop_mockup.png" alt="NexusCut video editor timeline and preview" width={1200} height={760} priority className="h-auto w-full rounded-2xl" /></div>
+          <div className="rounded-3xl border border-white/10 bg-gradient-to-br from-white/10 to-white/[0.02] p-2 shadow-2xl shadow-indigo-950/50"><Image src="/assets/nexuscut-web-editor.png" alt="NexusCut video editor timeline and preview" width={1200} height={760} priority className="h-auto w-full rounded-2xl" /></div>
         </div>
       </section>
 

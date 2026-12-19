@@ -54,7 +54,7 @@ export default function PadProductPage() {
         <div className="absolute inset-0 bg-fuchsia-500/20 blur-[100px] rounded-full" />
         <div className="relative rounded-2xl overflow-hidden border border-neutral-800 shadow-2xl shadow-black/50 aspect-video">
           <Image
-            src="/assets/tablet_mockup.png"
+            src="/assets/nexuscut-smart-cut-editor.png"
             alt="Screenshot of the NexusCut browser editor"
             fill
             className="object-cover"

@@ -61,9 +61,9 @@
 ### Local Visual Assets Ready for Upload
 - **Square Logo (512x512 PNG):** `C:\Projects\NexusCut-Website\NexusCut\mobile\assets\play-store-icon-512.png`
 - **Logo JPG:** `C:\Projects\NexusCut-Website\NexusCut\public\logo.jpg`
-- **Web Editor Screenshot:** `C:\Projects\NexusCut-Website\NexusCut\public\assets\desktop_mockup.png` (real NexusCut browser editor)
-- **Editor Smart-Cut + Captions Screenshot:** `C:\Projects\NexusCut-Website\NexusCut\public\assets\tablet_mockup.png` (real NexusCut browser editor)
-- **Mobile App Screenshot:** `C:\Projects\NexusCut-Website\NexusCut\public\assets\mobile_mockup.png` (real NexusCut mobile editor)
+- **Web Editor Screenshot:** `C:\Projects\NexusCut-Website\NexusCut\public\assets\nexuscut-web-editor.png` (real NexusCut browser editor)
+- **Editor Smart-Cut + Captions Screenshot:** `C:\Projects\NexusCut-Website\NexusCut\public\assets\nexuscut-smart-cut-editor.png` (real NexusCut browser editor)
+- **Mobile App Screenshot:** `C:\Projects\NexusCut-Website\NexusCut\public\assets\nexuscut-mobile-editor.png` (real NexusCut mobile editor)
 
 ---
 

@@ -44,7 +44,7 @@ export default function CreatorChallengePage() {
             <p className="mt-4 text-sm text-neutral-500">No credit card. Your free account includes 10 exports.</p>
           </div>
           <div className="rounded-3xl border border-white/10 bg-gradient-to-br from-white/10 to-white/[0.02] p-2 shadow-2xl shadow-indigo-950/40">
-            <Image src="/assets/desktop_mockup.png" alt="NexusCut timeline editor with a video project" width={1200} height={760} priority className="h-auto w-full rounded-2xl" />
+            <Image src="/assets/nexuscut-web-editor.png" alt="NexusCut timeline editor with a video project" width={1200} height={760} priority className="h-auto w-full rounded-2xl" />
           </div>
         </div>
       </section>

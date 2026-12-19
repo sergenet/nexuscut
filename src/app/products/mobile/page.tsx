@@ -54,7 +54,7 @@ export default function MobileProductPage() {
         <div className="absolute inset-0 bg-rose-500/20 blur-[80px] rounded-full" />
         <div className="relative rounded-[3rem] overflow-hidden border-4 border-neutral-800 shadow-2xl shadow-black/50 aspect-[9/19]">
           <Image
-            src="/assets/mobile_mockup.png"
+            src="/assets/nexuscut-mobile-editor.png"
             alt="Screenshot of the NexusCut mobile app editor"
             fill
             className="object-cover"

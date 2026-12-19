@@ -54,7 +54,7 @@ export default function DesktopProductPage() {
         <div className="absolute inset-0 bg-indigo-500/20 blur-[100px] rounded-full" />
         <div className="relative rounded-2xl overflow-hidden border border-neutral-800 shadow-2xl shadow-black/50 aspect-video">
           <Image
-            src="/assets/desktop_mockup.png"
+            src="/assets/nexuscut-web-editor.png"
             alt="Screenshot of the NexusCut browser editor"
             fill
             className="object-cover"
