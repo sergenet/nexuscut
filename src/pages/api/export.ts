@@ -22,20 +22,29 @@ type AudioEffect = { fileIndex?: number; url?: string; start: number; duration?:
 type BrollPath = { path: string; start: number; end: number };
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-/** Coerce a client-provided value to a finite number, falling back when invalid. */
+/** Coerce a client-provided value to a finite number, falling back when missing or invalid. */
 const num = (value: unknown, fallback: number): number => {
+  if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) {
+    return fallback;
+  }
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
 };
 
-/** Clamp a client-provided value into [min, max]; invalid values become the fallback. */
+/** Clamp a client-provided value into [min, max]; missing or invalid values become the fallback. */
 const clampNum = (value: unknown, fallback: number, min: number, max: number): number => {
+  if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) {
+    return fallback;
+  }
   const n = Number(value);
   return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
 };
 
 /** Clamp a client-provided value to an integer inside [min, max]. */
 const clampInt = (value: unknown, fallback: number, min: number, max: number): number => {
+  if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) {
+    return fallback;
+  }
   const n = Math.round(Number(value));
   return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
 };
@@ -632,10 +641,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           if (cached !== undefined) return cached;
           try {
             const { stdout } = await execFileAsync(ffprobeCmd, ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', filePath]);
-            const present = stdout.trim() === 'audio';
+            const present = /\baudio\b/i.test(stdout);
             audioPresence.set(filePath, present);
             return present;
-          } catch {
+          } catch (probeErr) {
+            console.warn('ffprobe audio detection failed for', filePath, errorMessage(probeErr));
             // A probe failure must not reject the whole export. Rendering a
             // silent track is the safe fallback for the affected segment.
             audioPresence.set(filePath, false);
