@@ -38,6 +38,26 @@ module.exports = function withIosDeploymentTargetFloor(config) {
         podfile += `\npost_install do |installer|${SNIPPET}end\n`;
       }
       fs.writeFileSync(podfilePath, podfile, 'utf8');
+
+      // Xcode 27 emits a spurious "error: the following command failed with exit code 0"
+      // when ExpoModulesJSI's nested xcodebuild runs with -quiet alongside warnings,
+      // causing outer xcodebuild to fail even though the binary compiles & signs cleanly.
+      const jsiScriptPath = path.join(
+        modConfig.modRequest.projectRoot,
+        'node_modules',
+        'expo-modules-jsi',
+        'apple',
+        'scripts',
+        'build-xcframework.sh'
+      );
+      if (fs.existsSync(jsiScriptPath)) {
+        const original = fs.readFileSync(jsiScriptPath, 'utf8');
+        const patched = original.replace(/^[ \t]*-quiet[ \t]*\\\r?\n/m, '');
+        if (patched !== original) {
+          fs.writeFileSync(jsiScriptPath, patched, 'utf8');
+        }
+      }
+
       return modConfig;
     },
   ]);
