@@ -11,7 +11,7 @@ import TransitionModal from './Editor/TransitionModal';
 import MobileBottomSheet from './Editor/MobileBottomSheet';
 import MobileActionBar from './Editor/MobileActionBar';
 import { useEditorStore, Track, TrackSegment, TranscriptWord } from '@/store/useEditorStore';
-import { Undo, Redo, UploadCloud, User, Sparkles, Save, Upload, Trash2, BookOpen, Crown, MessageSquare, X, Briefcase } from 'lucide-react';
+import { Undo, Redo, UploadCloud, User, Sparkles, Save, Upload, Trash2, BookOpen, Crown, MessageSquare, X, Briefcase, Pencil } from 'lucide-react';
 import GrowthModeWizard from './Editor/GrowthModeWizard';
 import FeedbackModal from './Editor/FeedbackModal';
 import { trackEvent } from '@/lib/analytics';
@@ -22,9 +22,20 @@ type ExportSubmission = { jobId?: string; queuePosition?: number; error?: string
 type ExportStatus = { status?: string; queuePosition?: number; progress?: number; stage?: string; error?: string };
 type SavedGrowthOption = { sourceName?: string; source?: string; [key: string]: unknown };
 type SavedEmbeddedMedia = { id: string; name: string; mimeType: string; duration?: number; dataUrl: string };
-type SavedProject = { version?: number; tracks?: Track[]; growthOptions?: SavedGrowthOption[]; transcriptionText?: string; transcriptionWords?: TranscriptWord[]; embeddedMedia?: SavedEmbeddedMedia[] };
+type SavedProject = { version?: number; projectName?: string; tracks?: Track[]; growthOptions?: SavedGrowthOption[]; transcriptionText?: string; transcriptionWords?: TranscriptWord[]; embeddedMedia?: SavedEmbeddedMedia[] };
 type AccountSummary = { authenticated: boolean; email: string | null; planTier: string };
 const getErrorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+function sanitizeProjectFileBase(name: string, fallback: string): string {
+  const trimmed = (name || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'untitled project') return fallback;
+  const cleaned = trimmed
+    .replace(/[^A-Za-z0-9._ -]+/g, '')
+    .trim()
+    .replace(/\s+/g, '_')
+    .slice(0, 80);
+  return cleaned || fallback;
+}
 
 type QueuedUploadFile = {
   fieldName: string;
@@ -209,6 +220,7 @@ export default function VideoEditor() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [completedDownloadUrl, setCompletedDownloadUrl] = useState<string | null>(null);
+  const [completedDownloadFilename, setCompletedDownloadFilename] = useState<string>('nexuscut_export.mp4');
   const [exportQuality, setExportQuality] = useState<'fast' | 'high'>('fast');
   const [exportLimitReached, setExportLimitReached] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -324,7 +336,9 @@ export default function VideoEditor() {
           useEditorStore.getState().setTracks(data.tracks);
           if (typeof data.transcriptionText === 'string') useEditorStore.getState().setTranscriptionText(data.transcriptionText);
           if (Array.isArray(data.transcriptionWords)) useEditorStore.getState().setTranscriptionWords(data.transcriptionWords);
-          if (typeof data.projectName === 'string') setProjectName(data.projectName);
+          if (typeof data.projectName === 'string') {
+            setProjectName(data.projectName.trim().toLowerCase() === 'untitled project' ? '' : data.projectName);
+          }
           if (data.aspectRatio === '9:16' || data.aspectRatio === '16:9' || data.aspectRatio === '1:1') setAspectRatio(data.aspectRatio);
           if (data.frameMode === 'fit' || data.frameMode === 'fill') setFrameMode(data.frameMode);
         }
@@ -439,6 +453,9 @@ export default function VideoEditor() {
 
         state.setTracks(remappedTracks);
         if (!Array.isArray(projectData)) {
+          if (typeof projectData.projectName === 'string') {
+            state.setProjectName(projectData.projectName.trim().toLowerCase() === 'untitled project' ? '' : projectData.projectName);
+          }
           if (typeof projectData.transcriptionText === 'string') state.setTranscriptionText(projectData.transcriptionText);
           if (Array.isArray(projectData.transcriptionWords)) state.setTranscriptionWords(projectData.transcriptionWords);
           if (Array.isArray(projectData.growthOptions)) {
@@ -487,7 +504,7 @@ export default function VideoEditor() {
     state.setTranscriptionWords([]);
     state.setCurrentTime(0);
     state.setZoomLevel(100);
-    state.setProjectName('Untitled project');
+    state.setProjectName('');
     setIsSidebarSheetOpen(false);
     setIsPropertiesSheetOpen(false);
     try {
@@ -507,7 +524,7 @@ export default function VideoEditor() {
       const res = await fetch('/api/projects', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: projectName, editorState })
+        body: JSON.stringify({ name: projectName.trim() || 'Untitled project', editorState })
       });
       if (!res.ok) throw new Error("Failed to sync project");
       notify("Project successfully synced to the cloud!");
@@ -543,12 +560,12 @@ export default function VideoEditor() {
         reader.onerror = () => reject(reader.error || new Error(`Could not preserve ${item.name}`));
         reader.readAsDataURL(item.file as File);
       })));
-      const data = JSON.stringify({ version: 4, tracks, growthOptions, transcriptionText, transcriptionWords, embeddedMedia });
+      const data = JSON.stringify({ version: 4, projectName: projectName.trim(), tracks, growthOptions, transcriptionText, transcriptionWords, embeddedMedia });
       const blob = new Blob([data], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${projectName.replace(/\s+/g, '_')}.json`;
+      a.download = `${sanitizeProjectFileBase(projectName, 'nexuscut_project')}.json`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (error) {
@@ -625,7 +642,9 @@ export default function VideoEditor() {
       const textTrack = textTracks.find(t => t.id === 'text-1');
       // Title presets live on separate tracks so they can overlap on screen.
       // Export every visible text track, rather than only the caption track.
-      const captions = textTracks.flatMap(track => track.segments.map(s => ({
+      const captions = textTracks.flatMap(track => track.segments
+        .filter(s => Boolean(s.text && s.text.trim()))
+        .map(s => ({
         text: s.text,
         start: s.start,
         end: s.end,
@@ -798,12 +817,17 @@ export default function VideoEditor() {
           
           if (statusData.status === 'completed') {
             statusAbortRef.current = null;
-            const downloadUrl = `/api/export/download?id=${encodeURIComponent(jobId)}`;
+            const currentProjectName = useEditorStore.getState().projectName;
+            const fileBase = sanitizeProjectFileBase(currentProjectName, `nexuscut_export_${jobId}`);
+            const downloadFilename = `${fileBase}.mp4`;
+            const nameParam = currentProjectName.trim() ? `&name=${encodeURIComponent(fileBase)}` : '';
+            const downloadUrl = `/api/export/download?id=${encodeURIComponent(jobId)}${nameParam}`;
             setCompletedDownloadUrl(downloadUrl);
+            setCompletedDownloadFilename(downloadFilename);
             // Trigger download via the download endpoint
             const download = document.createElement('a');
             download.href = downloadUrl;
-            download.download = `nexuscut_export_${jobId}.mp4`;
+            download.download = downloadFilename;
             download.click();
             notify('Your video export is complete!', 'success');
             trackEvent('export_completed', { quality: exportQuality, aspect_ratio: aspectRatio });
@@ -907,6 +931,29 @@ export default function VideoEditor() {
              </button>
            )}
         </div>
+
+        {/* Mobile Project Name Bar: always visible so projects are easy to identify, save, and export */}
+        <div className="h-9 w-full bg-neutral-950/95 border-b border-neutral-800/80 flex items-center gap-2 px-3 flex-shrink-0 z-10">
+          <Pencil className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
+          <input
+            type="text"
+            value={projectName.trim().toLowerCase() === 'untitled project' ? '' : projectName}
+            onChange={(e) => setProjectName(e.target.value)}
+            placeholder="Name your project..."
+            aria-label="Project name"
+            className="min-w-0 flex-1 bg-transparent text-xs font-semibold text-white placeholder:text-neutral-500 focus:outline-none"
+          />
+          {projectName.trim() && projectName.trim().toLowerCase() !== 'untitled project' && (
+            <button
+              type="button"
+              onClick={() => setProjectName('')}
+              aria-label="Clear project name"
+              className="rounded p-0.5 text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
         
         {/* The preview and timeline are the workspace. On a landscape tablet they
             sit side by side, preventing either from being hidden below the fold. */}
@@ -943,6 +990,17 @@ export default function VideoEditor() {
         </MobileBottomSheet>
         <MobileBottomSheet isOpen={isExportSheetOpen} onClose={() => setIsExportSheetOpen(false)} title="Export video">
           <div className="space-y-5 p-5">
+            <div>
+              <label className="mb-2 block text-xs font-bold uppercase tracking-wide text-neutral-400">Project name</label>
+              <input
+                type="text"
+                value={projectName.trim().toLowerCase() === 'untitled project' ? '' : projectName}
+                onChange={(e) => setProjectName(e.target.value)}
+                placeholder="Name your project..."
+                aria-label="Export project name"
+                className="w-full rounded-xl border border-neutral-700 bg-black px-4 py-3 text-sm font-semibold text-white placeholder:text-neutral-500 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
             <div><label className="mb-2 block text-xs font-bold uppercase tracking-wide text-neutral-400">Format</label><select value={aspectRatio} onChange={(e) => setAspectRatio(e.target.value as '9:16' | '16:9' | '1:1')} className="w-full rounded-xl border border-neutral-700 bg-black px-4 py-3 text-sm font-semibold text-white"><option value="9:16">9:16 Vertical</option><option value="16:9">16:9 Horizontal</option><option value="1:1">1:1 Square</option></select></div>
             <div><label className="mb-2 block text-xs font-bold uppercase tracking-wide text-neutral-400">Framing</label><select value={frameMode} onChange={(e) => setFrameMode(e.target.value as 'fit' | 'fill')} className="w-full rounded-xl border border-neutral-700 bg-black px-4 py-3 text-sm font-semibold text-white"><option value="fill">Fill screen (crop edges)</option><option value="fit">Fit whole video (black space)</option></select></div>
             <div><label className="mb-2 block text-xs font-bold uppercase tracking-wide text-neutral-400">Export speed</label><select value={exportQuality} onChange={(e) => setExportQuality(e.target.value as 'fast' | 'high')} className="w-full rounded-xl border border-neutral-700 bg-black px-4 py-3 text-sm font-semibold text-white"><option value="fast">Fast — 540p (recommended)</option><option value="high">High quality</option></select></div>
@@ -1007,15 +1065,18 @@ export default function VideoEditor() {
             <button onClick={() => setShowStartHere((visible) => !visible)} className="px-2 py-1 rounded-full bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/30 text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1">
               <BookOpen className="w-3.5 h-3.5" /> Click here to start
             </button>
-            <input 
-              type="text" 
-              value={projectName} 
-              onChange={(e) => setProjectName(e.target.value)}
-              placeholder="Project name"
-              aria-label="Project name"
-              title="Project name"
-              className="w-28 text-xs font-semibold text-neutral-300 bg-transparent border-b border-transparent hover:border-neutral-700 focus:border-indigo-500 focus:outline-none transition-colors px-1 placeholder:text-neutral-600"
-            />
+            <label className="flex items-center gap-1.5 rounded-lg border border-neutral-800 bg-neutral-900/70 px-2 py-1 focus-within:border-indigo-500 transition-colors">
+              <Pencil className="w-3 h-3 text-neutral-500 shrink-0" />
+              <input 
+                type="text" 
+                value={projectName.trim().toLowerCase() === 'untitled project' ? '' : projectName} 
+                onChange={(e) => setProjectName(e.target.value)}
+                placeholder="Name your project..."
+                aria-label="Project name"
+                title="Project name"
+                className="w-36 text-xs font-semibold text-neutral-200 bg-transparent focus:outline-none placeholder:text-neutral-500"
+              />
+            </label>
             <button 
               onClick={handleStartOver}
               className="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-xs font-medium transition-colors flex items-center gap-1"
@@ -1173,6 +1234,16 @@ export default function VideoEditor() {
               <button onClick={() => setIsExportSheetOpen(false)} className="rounded-lg p-2 text-neutral-400 hover:bg-neutral-800 hover:text-white" aria-label="Close export settings"><X className="h-5 w-5" /></button>
             </div>
             <div className="space-y-4">
+              <label className="block text-xs font-bold uppercase tracking-wide text-neutral-400">Project name
+                <input
+                  type="text"
+                  value={projectName.trim().toLowerCase() === 'untitled project' ? '' : projectName}
+                  onChange={(e) => setProjectName(e.target.value)}
+                  placeholder="Name your project..."
+                  aria-label="Export project name"
+                  className="mt-2 w-full rounded-xl border border-neutral-700 bg-black px-4 py-3 text-sm font-semibold normal-case text-white placeholder:text-neutral-500 focus:border-indigo-500 focus:outline-none"
+                />
+              </label>
               <label className="block text-xs font-bold uppercase tracking-wide text-neutral-400">Format
                 <select value={aspectRatio} onChange={(e) => setAspectRatio(e.target.value as '9:16' | '16:9' | '1:1')} className="mt-2 w-full rounded-xl border border-neutral-700 bg-black px-4 py-3 text-sm font-semibold text-white">
                   <option value="9:16">9:16 Vertical</option><option value="16:9">16:9 Horizontal</option><option value="1:1">1:1 Square</option>
@@ -1217,7 +1288,7 @@ export default function VideoEditor() {
           <span className="font-medium">Your exported video is ready.</span>
           <a
             href={completedDownloadUrl}
-            download
+            download={completedDownloadFilename}
             className="rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-bold text-neutral-950 transition-colors hover:bg-emerald-400"
           >
             Download MP4

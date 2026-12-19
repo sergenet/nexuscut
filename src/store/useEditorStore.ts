@@ -185,7 +185,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   isRecordingVoiceover: false,
   videoDuration: 0,
   zoomLevel: 100, // 100px per second by default
-  projectName: "Untitled project",
+  projectName: '',
   aspectRatio: '9:16',
   // Preserve the complete frame by default. Creators can explicitly choose
   // Fill screen when they want a deliberate crop.

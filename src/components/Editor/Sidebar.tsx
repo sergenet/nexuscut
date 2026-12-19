@@ -1226,9 +1226,9 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
                   key={i}
                   onClick={() => {
                     const defaults = {
-                      'Headline': { fontSize: 80, y: 30, text: 'NEW HEADLINE', fontFamily: 'Oswald', bold: true },
-                      'Subtitle': { fontSize: 40, y: 50, text: 'Subtitle Text', fontFamily: 'Montserrat', bold: false },
-                      'Body Text': { fontSize: 24, y: 70, text: 'Body text goes here...', fontFamily: 'Inter', bold: false }
+                      'Headline': { fontSize: 80, y: 30, text: '', fontFamily: 'Oswald', bold: true },
+                      'Subtitle': { fontSize: 40, y: 50, text: '', fontFamily: 'Montserrat', bold: false },
+                      'Body Text': { fontSize: 24, y: 70, text: '', fontFamily: 'Inter', bold: false }
                     };
                     const settings = defaults[title];
                     

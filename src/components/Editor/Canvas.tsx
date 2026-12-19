@@ -315,6 +315,10 @@ export default function Canvas() {
 
           {activeTexts.map(textSeg => {
             const isSelected = selectedSegmentId === textSeg.id;
+            const hasVisibleText = Boolean(textSeg.text?.trim());
+            if (!hasVisibleText && (!isSelected || isPlaying)) {
+              return null;
+            }
             const encodedRetentionMatch = textSeg.text?.match(/^(.*)\[\[([^\]]+)\]\](.*)$/);
             const retentionParts = textSeg.retentionWords?.length
               ? textSeg.retentionWords.map((word, index) => ({ word, active: index === textSeg.activeWordIndex }))
@@ -385,7 +389,9 @@ export default function Canvas() {
                 <span className="inline-block">
                   {retentionParts?.length
                     ? retentionParts.map((part, index) => <React.Fragment key={`${textSeg.id}-${index}`}><span style={{ color: part.active ? (brandKit?.secondaryColor || '#FFD400') : (brandKit?.primaryColor || '#FFFFFF'), fontSize: part.active ? '1.12em' : '1em' }}>{part.word}</span>{index < retentionParts.length - 1 ? ' ' : ''}</React.Fragment>)
-                    : textSeg.text}
+                    : hasVisibleText
+                      ? textSeg.text
+                      : <span className="opacity-45 italic">{textSeg.name ? `Type your ${textSeg.name.toLowerCase()}...` : 'Type text...'}</span>}
                 </span>
               </div>
             );

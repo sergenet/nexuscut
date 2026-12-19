@@ -54,6 +54,10 @@ interface EditorState {
   isPlaying: boolean;
   videoDuration: number;
   
+  // Project metadata
+  projectName: string;
+  setProjectName: (name: string) => void;
+
   // Timeline zoom
   zoomLevel: number; // Pixels per second
   // Tracks & Library
@@ -116,6 +120,8 @@ export const useEditorStore = create<EditorState>((set) => ({
   isPlaying: false,
   videoDuration: 0,
   zoomLevel: 10, // 10px per second by default
+  projectName: '',
+  setProjectName: (name) => set({ projectName: name }),
   timelineScrollX: 0,
   draggedMedia: null,
   highlightedTrackId: null,
@@ -179,11 +185,13 @@ export const useEditorStore = create<EditorState>((set) => ({
         { id: 'text-1', type: 'text', name: 'Captions', segments: [demoTextSegment] },
       ],
       videoDuration: 10,
-      currentTime: 0
+      currentTime: 0,
+      projectName: 'Demo Project'
     };
   }),
 
   resetProject: () => set(() => ({
+    projectName: '',
     mediaLibrary: [],
     tracks: [
       { id: 'background-1', type: 'video', name: 'Background', segments: [] },

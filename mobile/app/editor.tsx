@@ -16,7 +16,7 @@ interface MediaPipeModule {
   FilesetResolver: { forVisionTasks: (url: string) => Promise<unknown> };
 }
 interface CloudProject { id: string; state_json: string; title?: string; updated_at?: string }
-interface SavedEditorState { tracks?: Track[]; timelineScrollX?: number; zoomLevel?: number; videoDuration?: number }
+interface SavedEditorState { projectName?: string; tracks?: Track[]; timelineScrollX?: number; zoomLevel?: number; videoDuration?: number }
 interface CaptionWord { word: string; start: number; end: number }
 interface WebSliderProps { value: number; min: number; max: number; step?: number; onChange: (value: number) => void }
 interface DraggableLibraryItemProps {
@@ -63,6 +63,17 @@ import {
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 
 const MOBILE_TEXT_PLACEHOLDERS = new Set(['Headline', 'Subtitle', 'Body Text']);
+
+function sanitizeMobileFileBase(name: string, fallback: string): string {
+  const trimmed = (name || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'untitled project') return fallback;
+  const cleaned = trimmed
+    .replace(/[^A-Za-z0-9._ -]+/g, '')
+    .trim()
+    .replace(/\s+/g, '_')
+    .slice(0, 80);
+  return cleaned || fallback;
+}
 
 function resolveMobileTextPlaceholderChange(prev: string, next: string): string {
   if (!MOBILE_TEXT_PLACEHOLDERS.has(prev)) return next;
@@ -267,7 +278,9 @@ export default function Editor() {
     undo,
     redo,
     undoStack,
-    redoStack
+    redoStack,
+    projectName,
+    setProjectName
   } = useEditorStore();
   
   const [isExporting, setIsExporting] = useState(false);
@@ -366,7 +379,9 @@ export default function Editor() {
     setIsSaving(true);
     try {
       const state = useEditorStore.getState();
+      const cloudTitle = (state.projectName || '').trim() || 'Untitled project';
       const stateJson = JSON.stringify({
+        projectName: state.projectName || '',
         tracks: state.tracks,
         timelineScrollX: state.timelineScrollX,
         zoomLevel: state.zoomLevel,
@@ -375,7 +390,7 @@ export default function Editor() {
       
       const { error } = await supabase
         .from('projects')
-        .insert([{ user_id: user.id, title: 'My Awesome Edit', state_json: stateJson }])
+        .insert([{ user_id: user.id, title: cloudTitle, state_json: stateJson }])
         .select();
         
       if (error) throw error;
@@ -419,6 +434,7 @@ export default function Editor() {
     try {
       const state = JSON.parse(project.state_json) as SavedEditorState;
       useEditorStore.setState({
+        projectName: state.projectName || project.title || '',
         tracks: state.tracks || [],
         timelineScrollX: state.timelineScrollX || 0,
         zoomLevel: state.zoomLevel || 100,
@@ -999,7 +1015,7 @@ export default function Editor() {
             duration: currentDraggedMedia.duration,
             type: currentDraggedMedia.type,
             src: currentDraggedMedia.uri,
-            text: currentDraggedMedia.type === 'text' ? currentDraggedMedia.name : undefined,
+            text: currentDraggedMedia.type === 'text' ? '' : undefined,
             fontSize: currentDraggedMedia.type === 'text' ? (currentDraggedMedia.name === 'Headline' ? 48 : currentDraggedMedia.name === 'Subtitle' ? 32 : 24) : undefined,
             color: '#ffffff',
             yPosition: currentDraggedMedia.type === 'text' ? (currentDraggedMedia.name === 'Subtitle' ? 80 : 50) : undefined,
@@ -1225,6 +1241,7 @@ export default function Editor() {
   const handleSaveLocal = () => {
     const store = useEditorStore.getState();
     const projectData = {
+      projectName: store.projectName || '',
       tracks: store.tracks,
       mediaLibrary: store.mediaLibrary,
       videoDuration: store.videoDuration
@@ -1234,7 +1251,7 @@ export default function Editor() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `NexusCut_Project_${Date.now()}.ncp`;
+    a.download = `${sanitizeMobileFileBase(store.projectName, `NexusCut_Project_${Date.now()}`)}.ncp`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1275,6 +1292,7 @@ export default function Editor() {
             }
             
             useEditorStore.setState({
+               projectName: typeof parsed.projectName === 'string' ? parsed.projectName : '',
                tracks: JSON.parse(finalTracksStr),
                mediaLibrary: JSON.parse(finalMediaStr),
                videoDuration: parsed.videoDuration || 0,
@@ -1357,7 +1375,9 @@ export default function Editor() {
           fileIndex: segment.src ? sourceIndexes.get(segment.src) : undefined,
         })));
 
-        const captions = tracks.filter(track => track.type === 'text').flatMap(track => track.segments.map(segment => ({
+        const captions = tracks.filter(track => track.type === 'text').flatMap(track => track.segments
+          .filter(segment => Boolean(segment.text && segment.text.trim()))
+          .map(segment => ({
           text: segment.text || '',
           start: segment.start,
           end: segment.end,
@@ -1606,7 +1626,10 @@ export default function Editor() {
           setLiveLogs([status.stage || status.status || 'Rendering…']);
           if (status.status === 'error') throw new Error(status.error || 'The export failed.');
           if (status.status === 'completed') {
-            const downloadUrl = `${apiBase}/api/export/download?id=${encodeURIComponent(submissionData.jobId)}`;
+            const currentProjectName = useEditorStore.getState().projectName;
+            const exportFileBase = sanitizeMobileFileBase(currentProjectName, `NexusCut_Export_${Date.now()}`);
+            const nameParam = currentProjectName.trim() ? `&name=${encodeURIComponent(exportFileBase)}` : '';
+            const downloadUrl = `${apiBase}/api/export/download?id=${encodeURIComponent(submissionData.jobId)}${nameParam}`;
             if (Platform.OS === 'web') {
               const dlController = new AbortController();
               exportAbortRef.current = dlController;
@@ -1621,7 +1644,7 @@ export default function Editor() {
               }
               const anchor = document.createElement('a');
               anchor.href = objectUrl;
-              anchor.download = `NexusCut_Export_${Date.now()}.mp4`;
+              anchor.download = `${exportFileBase}.mp4`;
               anchor.click();
               URL.revokeObjectURL(objectUrl);
               setIsExporting(false);
@@ -1633,7 +1656,7 @@ export default function Editor() {
             if (exportRunIdRef.current !== runId) return;
             if (!permission.granted) throw new Error('Photo-library permission is required to save the exported video.');
             setLiveLogs(['Downloading rendered video…']);
-            const destination = new File(Paths.cache, `NexusCut_Export_${Date.now()}.mp4`);
+            const destination = new File(Paths.cache, `${exportFileBase}.mp4`);
             let downloaded: File | null = null;
             for (let dlAttempt = 0; dlAttempt < 3; dlAttempt += 1) {
               if (exportRunIdRef.current !== runId) return;
@@ -1891,7 +1914,7 @@ export default function Editor() {
           duration: currentDraggedMedia.duration,
           type: currentDraggedMedia.type,
           src: currentDraggedMedia.uri,
-          text: currentDraggedMedia.type === 'text' ? currentDraggedMedia.name : undefined,
+          text: currentDraggedMedia.type === 'text' ? '' : undefined,
           fontSize: currentDraggedMedia.type === 'text' ? (currentDraggedMedia.name === 'Headline' ? 48 : currentDraggedMedia.name === 'Subtitle' ? 32 : 24) : undefined,
           color: '#ffffff',
           yPosition: currentDraggedMedia.type === 'text' ? (currentDraggedMedia.name === 'Subtitle' ? 80 : 50) : undefined,
@@ -2106,6 +2129,24 @@ export default function Editor() {
         </View>
       </View>
 
+      {/* Project Name Bar */}
+      <View style={styles.projectNameBar}>
+        <Ionicons name="pencil-outline" size={14} color="#71717a" />
+        <TextInput
+          style={styles.projectNameInput}
+          value={projectName}
+          onChangeText={setProjectName}
+          placeholder="Name your project..."
+          placeholderTextColor="#71717a"
+          returnKeyType="done"
+        />
+        {projectName.length > 0 && (
+          <TouchableOpacity onPress={() => setProjectName('')} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+            <Ionicons name="close-circle" size={16} color="#71717a" />
+          </TouchableOpacity>
+        )}
+      </View>
+
       {/* Auth Modal */}
       {showAuthModal && (
         <View style={styles.authModalContainer}>
@@ -2315,7 +2356,7 @@ export default function Editor() {
                           end: dropTime + 5,
                           duration: 5,
                           type: 'text',
-                          text: item.name,
+                          text: '',
                           fontSize: isHeadline ? 48 : isSubtitle ? 32 : 24,
                           yPosition: isHeadline ? 50 : isSubtitle ? 80 : 90,
                           xPosition: 50,
@@ -2630,8 +2671,8 @@ export default function Editor() {
                             updateSegment(selectedSegment.trackId, selectedSegment.id, { text: nextText });
                           }}
                           selectTextOnFocus={MOBILE_TEXT_PLACEHOLDERS.has(selectedSegment.text || '')}
-                          placeholder="Enter text..."
-                          placeholderTextColor="#52525b"
+                          placeholder="Type your text here..."
+                          placeholderTextColor="#71717a"
                           multiline
                         />
                       </View>
@@ -2846,6 +2887,15 @@ export default function Editor() {
               )}
             </View>
             
+            <Text style={styles.settingLabel}>PROJECT NAME</Text>
+            <TextInput
+              style={[styles.customInput, { marginBottom: 14 }]}
+              value={projectName}
+              onChangeText={setProjectName}
+              placeholder="Name your project..."
+              placeholderTextColor="#71717a"
+            />
+
             <Text style={styles.settingLabel}>ASPECT RATIO</Text>
             <View style={styles.optionsRow}>
               <TouchableOpacity 
@@ -3022,6 +3072,23 @@ const styles = StyleSheet.create({
   topBarActions: {
     flex: 1,
     marginLeft: 12,
+  },
+  projectNameBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    height: 36,
+    backgroundColor: 'rgba(9, 9, 11, 0.92)',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255,255,255,0.06)',
+  },
+  projectNameInput: {
+    flex: 1,
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '600',
+    paddingVertical: 4,
   },
   topBarPinned: {
     flexDirection: 'row',

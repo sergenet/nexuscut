@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useEditorStore, Track, TrackSegment } from '@/store/useEditorStore';
 import { Type, Maximize, Bold, Italic, AlignLeft, AlignCenter, AlignRight, Trash2, Scissors } from 'lucide-react';
 import { toast } from '@/lib/toast';
@@ -53,17 +53,31 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
 
 export default function PropertiesPanel({ onDone }: { onDone?: () => void }) {
   const { selectedSegmentId, tracks, currentTime, splitSegment, updateSegment, updateSegmentRealtime, updateAllSegments, selectSegment, removeSegment, videoDuration } = useEditorStore();
-
-  if (!selectedSegmentId) return null;
+  const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
 
   let selectedSeg: TrackSegment | null = null;
   let selectedTrack: Track | null = null;
-  for (const track of tracks) {
-    const seg = track.segments.find((s) => s.id === selectedSegmentId);
-    if (seg) { selectedSeg = seg; selectedTrack = track; break; }
+  if (selectedSegmentId) {
+    for (const track of tracks) {
+      const seg = track.segments.find((s) => s.id === selectedSegmentId);
+      if (seg) { selectedSeg = seg; selectedTrack = track; break; }
+    }
   }
 
-  if (!selectedSeg || !selectedTrack) return null;
+  const selectedSegType = selectedSeg?.type;
+  const selectedSegIsEmpty = selectedSeg?.type === 'text' && !(selectedSeg.text || '').trim();
+
+  useEffect(() => {
+    if (selectedSegType === 'text' && selectedSegIsEmpty && textAreaRef.current) {
+      const el = textAreaRef.current;
+      const timer = window.setTimeout(() => {
+        try { el.focus(); } catch {}
+      }, 50);
+      return () => window.clearTimeout(timer);
+    }
+  }, [selectedSegmentId, selectedSegType, selectedSegIsEmpty]);
+
+  if (!selectedSegmentId || !selectedSeg || !selectedTrack) return null;
 
   const handleUpdate = (updates: Partial<TrackSegment>) => {
     if (selectedSeg.name === 'Caption' && !('text' in updates)) {
@@ -111,6 +125,7 @@ export default function PropertiesPanel({ onDone }: { onDone?: () => void }) {
             <div>
               <SectionLabel>Content</SectionLabel>
               <textarea
+                ref={textAreaRef}
                 value={selectedSeg.text || ''}
                 onFocus={(e) => {
                   const current = e.currentTarget.value;
@@ -126,7 +141,7 @@ export default function PropertiesPanel({ onDone }: { onDone?: () => void }) {
                   const nextText = resolveTextInputChange(selectedSeg.text || '', e.target.value);
                   handleUpdate({ text: nextText });
                 }}
-                className={`w-full h-20 bg-black border border-neutral-800 rounded-lg p-3 text-sm focus:border-indigo-500 focus:outline-none resize-none transition-colors ${DEFAULT_TEXT_PLACEHOLDERS.has(selectedSeg.text || '') ? 'text-neutral-400' : 'text-white'}`}
+                className={`w-full h-20 bg-black border border-neutral-800 rounded-lg p-3 text-sm focus:border-indigo-500 focus:outline-none resize-none transition-colors placeholder:text-neutral-500 ${DEFAULT_TEXT_PLACEHOLDERS.has(selectedSeg.text || '') ? 'text-neutral-400' : 'text-white'}`}
                 placeholder={selectedSeg.name ? `Type your ${selectedSeg.name.toLowerCase()}...` : 'Enter text...'}
               />
             </div>

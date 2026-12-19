@@ -67,7 +67,7 @@ export default function SegmentItem({ segment }: SegmentItemProps) {
       )}
       
       <div className="text-xs font-medium text-white truncate drop-shadow-md z-10 pointer-events-none">
-        {segment.type === 'text' ? segment.text : `${segment.name || segment.type} clip`}
+        {segment.type === 'text' ? (segment.text?.trim() || segment.name || 'Text') : `${segment.name || segment.type} clip`}
       </div>
       
       {/* Delete badge: only interactive when selected so unselected clips never steal taps from tiny neighbors */}

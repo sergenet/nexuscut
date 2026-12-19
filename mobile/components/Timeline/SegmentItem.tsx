@@ -272,7 +272,7 @@ export default function SegmentItem({ segment }: SegmentItemProps) {
         <View style={styles.clipTopBar} pointerEvents="none">
           <Text style={styles.text} numberOfLines={1}>
             {segment.type === 'text' 
-            ? segment.text 
+            ? (segment.text?.trim() || 'Text')
             : segment.type === 'live' || segment.src === 'LIVE_FEED'
               ? `📹 Live Feed ∞`
               : `🎬 ${segment.src?.split('/').pop()?.substring(0,10) || segment.type} ${Math.floor(segment.duration / 60)}:${Math.floor(segment.duration % 60).toString().padStart(2, '0')}`}

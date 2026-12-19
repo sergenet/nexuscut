@@ -13,6 +13,18 @@ export const config = {
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const EXPORT_RETENTION_MS = 2 * 60 * 60 * 1000; // Keep finished exports downloadable for 2 hours
 
+function sanitizeDownloadFilename(rawName: string | string[] | undefined, fallbackId: string): string {
+  const value = Array.isArray(rawName) ? rawName[0] : rawName;
+  if (!value) return `nexuscut_export_${fallbackId}.mp4`;
+  const cleaned = value
+    .replace(/\.mp4$/i, '')
+    .replace(/[^A-Za-z0-9._ -]+/g, '')
+    .trim()
+    .replace(/\s+/g, '_')
+    .slice(0, 80);
+  return cleaned ? `${cleaned}.mp4` : `nexuscut_export_${fallbackId}.mp4`;
+}
+
 function cleanupExpiredExports(tempDir: string, currentId: string) {
   try {
     const cutoff = Date.now() - EXPORT_RETENTION_MS;
@@ -52,7 +64,7 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
   try {
     const stat = fs.statSync(finalPath);
     const fileSize = stat.size;
-    const filename = `nexuscut_export_${id}.mp4`;
+    const filename = sanitizeDownloadFilename(req.query.name, id);
     const baseHeaders: Record<string, string | number> = {
       'Content-Type': 'video/mp4',
       'Content-Disposition': `attachment; filename="${filename}"`,
