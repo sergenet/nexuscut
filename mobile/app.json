@@ -15,7 +15,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.sergenet.nexuscut",
-      "buildNumber": "10",
+      "buildNumber": "11",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
       }
@@ -43,6 +43,7 @@
       "./plugins/withAndroidReleaseSigning",
       "./plugins/withAndroidGradleProperties",
       "./plugins/withMailAppQueries",
+      "./plugins/withIosDeploymentTargetFloor",
       [
         "expo-audio",
         {
