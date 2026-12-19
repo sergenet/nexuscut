@@ -52,10 +52,10 @@ export default function PadProductPage() {
       {/* Mockup Showcase */}
       <div className="px-6 max-w-4xl mx-auto mb-32 relative">
         <div className="absolute inset-0 bg-fuchsia-500/20 blur-[100px] rounded-full" />
-        <div className="relative rounded-2xl overflow-hidden border border-neutral-800 shadow-2xl shadow-black/50 aspect-[4/3]">
+        <div className="relative rounded-2xl overflow-hidden border border-neutral-800 shadow-2xl shadow-black/50 aspect-video">
           <Image
             src="/assets/tablet_mockup.png"
-            alt="Concept mockup of the planned NexusCut Pad interface"
+            alt="Screenshot of the NexusCut browser editor"
             fill
             className="object-cover"
           />
@@ -104,7 +104,8 @@ export default function PadProductPage() {
         <h2 className="text-2xl font-bold text-white mt-12 mb-4">What is not being promised here</h2>
         <p className="text-neutral-400 leading-relaxed">
           No release window, no price, no feature list that could be mistaken for a roadmap
-          commitment. The three cards above are design directions, and the mockup is a drawing. If
+          commitment. The three cards above are design directions, and the image shows the current
+          browser editor rather than a tablet build. If
           an app store listing appears with this name before that changes, it is not ours.
         </p>
 

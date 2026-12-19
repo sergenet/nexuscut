@@ -31,7 +31,7 @@ export default function DesktopProductPage() {
           NexusCut <span className="text-indigo-500">Desktop</span> Preview
         </h1>
         <p className="text-xl text-neutral-400 mb-10 max-w-2xl mx-auto">
-          The native desktop application is in development. The image below is a concept mockup; current editing is available in the browser editor.
+          The native desktop application is in development. The image below shows the current NexusCut browser editor, where editing is available today.
         </p>
         <div className="flex items-center justify-center gap-4">
           <button
@@ -55,7 +55,7 @@ export default function DesktopProductPage() {
         <div className="relative rounded-2xl overflow-hidden border border-neutral-800 shadow-2xl shadow-black/50 aspect-video">
           <Image
             src="/assets/desktop_mockup.png"
-            alt="Concept mockup of the planned NexusCut Desktop interface"
+            alt="Screenshot of the NexusCut browser editor"
             fill
             className="object-cover"
           />
