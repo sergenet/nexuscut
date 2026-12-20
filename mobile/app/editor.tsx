@@ -68,7 +68,8 @@ function sanitizeMobileFileBase(name: string, fallback: string): string {
   const trimmed = (name || '').trim();
   if (!trimmed || trimmed.toLowerCase() === 'untitled project') return fallback;
   const cleaned = trimmed
-    .replace(/[^A-Za-z0-9._ -]+/g, '')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '')
+    .replace(/\.+$/g, '')
     .trim()
     .replace(/\s+/g, '_')
     .slice(0, 80);
@@ -1790,17 +1791,62 @@ export default function Editor() {
       }
       
       const data = await apiResponse.json() as { words?: CaptionWord[] };
-      const words = data.words || [];
-      
-      words.forEach((w: CaptionWord) => {
+      const words = (data.words || []).filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.word?.trim());
+      const CJK_NO_SPACE_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
+      const SENTENCE_END_RE = /[.!?。！？]$/;
+      const CLAUSE_END_RE = /[,;、，；]$/;
+      const joinTokens = (tokens: string[]) => {
+        let out = '';
+        for (const raw of tokens) {
+          const token = raw.trim();
+          if (!token) continue;
+          if (!out) { out = token; continue; }
+          const prevChar = out[out.length - 1];
+          const nextChar = token[0];
+          const noSpace =
+            CJK_NO_SPACE_RE.test(prevChar) ||
+            CJK_NO_SPACE_RE.test(nextChar) ||
+            /^[、。！？，．,.!?;:）」』】]/.test(nextChar) ||
+            /[（「『【]$/.test(prevChar);
+          out += noSpace ? token : ` ${token}`;
+        }
+        return out;
+      };
+      const grouped: Array<{ words: string[]; start: number; end: number }> = [];
+      let currentGroup: { words: string[]; start: number; end: number } | null = null;
+      const flushGroup = () => { if (currentGroup) grouped.push(currentGroup); currentGroup = null; };
+      for (const w of words) {
+        const token = w.word.trim();
+        const wordEnd = Math.max(w.end, w.start + 0.12);
+        const hasPause = currentGroup ? w.start - currentGroup.end > 0.45 : false;
+        const candidate = currentGroup ? joinTokens([...currentGroup.words, token]) : token;
+        const isCjk = CJK_NO_SPACE_RE.test(candidate);
+        const isTooLong = currentGroup
+          ? (isCjk ? candidate.length > 16 : currentGroup.words.length >= 5 || candidate.length > 32)
+          : false;
+        const lastWord = currentGroup ? currentGroup.words[currentGroup.words.length - 1] : '';
+        const isMidComma = currentGroup
+          ? (isCjk ? joinTokens(currentGroup.words).length >= 8 && CLAUSE_END_RE.test(lastWord) : currentGroup.words.length >= 3 && CLAUSE_END_RE.test(lastWord))
+          : false;
+        if (currentGroup && (hasPause || isTooLong || isMidComma)) flushGroup();
+        if (!currentGroup) currentGroup = { words: [], start: w.start, end: wordEnd };
+        currentGroup.words.push(token);
+        currentGroup.end = Math.max(currentGroup.end, wordEnd);
+        if (SENTENCE_END_RE.test(token)) flushGroup();
+      }
+      flushGroup();
+
+      grouped.forEach((group) => {
+        const segStart = sourceMedia.start + group.start;
+        const segEnd = sourceMedia.start + group.end;
         addSegment('text-1', {
           id: randomId(),
           trackId: 'text-1',
-          start: sourceMedia.start + w.start,
-          end: sourceMedia.start + w.end,
-          duration: w.end - w.start,
+          start: segStart,
+          end: segEnd,
+          duration: Math.max(0.2, segEnd - segStart),
           type: 'text',
-          text: w.word,
+          text: joinTokens(group.words),
           fontSize: 32,
           color: '#ffffff',
           yPosition: 80,

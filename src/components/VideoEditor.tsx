@@ -30,7 +30,8 @@ function sanitizeProjectFileBase(name: string, fallback: string): string {
   const trimmed = (name || '').trim();
   if (!trimmed || trimmed.toLowerCase() === 'untitled project') return fallback;
   const cleaned = trimmed
-    .replace(/[^A-Za-z0-9._ -]+/g, '')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '')
+    .replace(/\.+$/g, '')
     .trim()
     .replace(/\s+/g, '_')
     .slice(0, 80);

@@ -13,16 +13,32 @@ export const config = {
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const EXPORT_RETENTION_MS = 2 * 60 * 60 * 1000; // Keep finished exports downloadable for 2 hours
 
-function sanitizeDownloadFilename(rawName: string | string[] | undefined, fallbackId: string): string {
+function buildDownloadDisposition(rawName: string | string[] | undefined, fallbackId: string): string {
+  const fallback = `nexuscut_export_${fallbackId}.mp4`;
   const value = Array.isArray(rawName) ? rawName[0] : rawName;
-  if (!value) return `nexuscut_export_${fallbackId}.mp4`;
-  const cleaned = value
+  if (!value) return `attachment; filename="${fallback}"`;
+  const unicodeClean = value
     .replace(/\.mp4$/i, '')
-    .replace(/[^A-Za-z0-9._ -]+/g, '')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '')
+    .replace(/\.+$/g, '')
     .trim()
     .replace(/\s+/g, '_')
     .slice(0, 80);
-  return cleaned ? `${cleaned}.mp4` : `nexuscut_export_${fallbackId}.mp4`;
+  if (!unicodeClean) return `attachment; filename="${fallback}"`;
+  const asciiClean = unicodeClean
+    .replace(/[^A-Za-z0-9._-]+/g, '')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80);
+  const asciiFilename = asciiClean ? `${asciiClean}.mp4` : fallback;
+  const utf8Filename = `${unicodeClean}.mp4`;
+  if (utf8Filename === asciiFilename) {
+    return `attachment; filename="${asciiFilename}"`;
+  }
+  const encodedUtf8 = encodeURIComponent(utf8Filename).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
 function cleanupExpiredExports(tempDir: string, currentId: string) {
@@ -64,10 +80,10 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
   try {
     const stat = fs.statSync(finalPath);
     const fileSize = stat.size;
-    const filename = sanitizeDownloadFilename(req.query.name, id);
+    const contentDisposition = buildDownloadDisposition(req.query.name, id);
     const baseHeaders: Record<string, string | number> = {
       'Content-Type': 'video/mp4',
-      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Content-Disposition': contentDisposition,
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'private, max-age=3600',
       'X-Accel-Buffering': 'no',

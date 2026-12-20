@@ -7,9 +7,17 @@ type InputWord = { id: string; text: string; start: number; end: number };
 type Suggestion = { wordIds: string[]; reason: 'filler' | 'repetition'; label: string };
 
 const fillerWords = new Set([
+  // English fillers
   'um', 'umm', 'uh', 'uhh', 'erm', 'er', 'hmm', 'hm',
   'basically', 'actually', 'literally', 'like',
+  // Japanese fillers
+  'えーと', 'えっと', 'えーっと', 'えー', 'あの', 'あのー', 'あのう',
+  'そのー', 'うーん', 'うーんと', 'まあ', 'まぁ', 'なんか',
 ]);
+
+const CJK_NO_SPACE_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
+const joinLabelTokens = (tokens: string[]) =>
+  tokens.some(token => CJK_NO_SPACE_RE.test(token)) ? tokens.join('') : tokens.join(' ');
 
 const normalize = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
 
@@ -63,7 +71,7 @@ export async function POST(request: Request) {
         suggestions.push({
           wordIds: validWords.slice(index - size, index).map(word => word.id),
           reason: 'repetition',
-          label: `Repeated phrase: ${validWords.slice(index - size, index).map(word => word.text).join(' ')}`,
+          label: `Repeated phrase: ${joinLabelTokens(validWords.slice(index - size, index).map(word => word.text))}`,
         });
         index += size - 1;
       }

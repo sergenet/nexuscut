@@ -23,6 +23,7 @@ export async function POST(req: Request) {
           role: 'system',
           content: `You are an expert TikTok and YouTube Shorts growth manager. 
 Your goal is to generate 3 highly engaging, viral post captions (descriptions) for a short-form video based on a topic provided by the user. 
+Always write the captions and hashtags in the same language as the user's topic.
 Each caption must include:
 1. A strong opening sentence.
 2. A CTA (Call to action) like "Save this for later" or "Drop a comment".

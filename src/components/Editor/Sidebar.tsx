@@ -811,6 +811,30 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         timedWords.sort((a, b) => a.start - b.start);
         state.setTranscriptionWords(timedWords);
 
+        const CJK_NO_SPACE_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
+        const SENTENCE_END_RE = /[.!?。！？]$/;
+        const CLAUSE_END_RE = /[,;、，；]$/;
+        const joinCaptionTokens = (tokens: string[]): string => {
+          let out = '';
+          for (const raw of tokens) {
+            const token = raw.trim();
+            if (!token) continue;
+            if (!out) {
+              out = token;
+              continue;
+            }
+            const prevChar = out[out.length - 1];
+            const nextChar = token[0];
+            const noSpace =
+              CJK_NO_SPACE_RE.test(prevChar) ||
+              CJK_NO_SPACE_RE.test(nextChar) ||
+              /^[、。！？，．,.!?;:）」』】]/.test(nextChar) ||
+              /[（「『【]$/.test(prevChar);
+            out += noSpace ? token : ` ${token}`;
+          }
+          return out;
+        };
+
         type CaptionPhrase = { words: string[]; start: number; end: number; segmentId: string; sourceSrc: string };
         const phrases: CaptionPhrase[] = [];
         let phrase: CaptionPhrase | null = null;
@@ -819,14 +843,27 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         timedWords.forEach(word => {
           const hasPause = phrase ? word.start - phrase.end > 0.45 : false;
           const startsNewClip = phrase ? word.segmentId !== phrase.segmentId : false;
-          const isTooLong = phrase ? phrase.words.length >= 5 || (phrase.words.join(' ') + ' ' + word.text).length > 32 : false;
-          const isMidLengthWithComma = phrase ? phrase.words.length >= 3 && /[,;]$/.test(phrase.words[phrase.words.length - 1]) : false;
+          const candidateText = phrase ? joinCaptionTokens([...phrase.words, word.text]) : word.text;
+          const isCjkPhrase = CJK_NO_SPACE_RE.test(candidateText);
+          // Japanese/Chinese transcripts arrive from Whisper as short 1-2 char
+          // tokens without spaces, so group by ~16 visible characters instead of 5 tokens.
+          const isTooLong = phrase
+            ? (isCjkPhrase
+                ? candidateText.length > 16
+                : phrase.words.length >= 5 || candidateText.length > 32)
+            : false;
+          const lastWord = phrase ? phrase.words[phrase.words.length - 1] : '';
+          const isMidLengthWithComma = phrase
+            ? (isCjkPhrase
+                ? joinCaptionTokens(phrase.words).length >= 8 && CLAUSE_END_RE.test(lastWord)
+                : phrase.words.length >= 3 && CLAUSE_END_RE.test(lastWord))
+            : false;
 
           if (phrase && (hasPause || startsNewClip || isTooLong || isMidLengthWithComma)) finishPhrase();
           if (!phrase) phrase = { words: [], start: word.start, end: word.end, segmentId: word.segmentId, sourceSrc: word.sourceSrc };
           phrase.words.push(word.text);
           phrase.end = Math.max(phrase.end, word.end);
-          if (/[.!?]$/.test(word.text)) finishPhrase();
+          if (SENTENCE_END_RE.test(word.text)) finishPhrase();
         });
         finishPhrase();
 
@@ -836,8 +873,13 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         phrases.forEach((caption, index) => {
           const nextStart = phrases[index + 1]?.start ?? Infinity;
           const start = Math.max(caption.start, previousEnd + 0.02);
+          const captionText = joinCaptionTokens(caption.words);
+          const isCjk = CJK_NO_SPACE_RE.test(captionText);
           // Allow caption to linger comfortably so viewers can read it, but end cleanly before next phrase
-          const naturalEnd = Math.max(caption.end + 0.35, start + Math.min(2.5, Math.max(0.8, caption.words.length * 0.3)));
+          const estimatedReadSeconds = isCjk
+            ? Math.min(2.8, Math.max(0.9, captionText.length * 0.16))
+            : Math.min(2.5, Math.max(0.8, caption.words.length * 0.3));
+          const naturalEnd = Math.max(caption.end + 0.35, start + estimatedReadSeconds);
           const maxAllowedEnd = nextStart !== Infinity ? nextStart - 0.04 : caption.end + 0.6;
           const end = Math.max(start + 0.2, Math.min(naturalEnd, maxAllowedEnd));
           previousEnd = end;
@@ -845,7 +887,7 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
           if (!firstCaptionId) firstCaptionId = newId;
           newCaptionSegments.push({
             id: newId, trackId: 'text-1', start, end, duration: end - start,
-            type: 'text', name: 'Caption', text: caption.words.join(' '), src: caption.sourceSrc,
+            type: 'text', name: 'Caption', text: captionText, src: caption.sourceSrc,
             color: '#FFD700', fontSize: 48, y: 80
           });
         });

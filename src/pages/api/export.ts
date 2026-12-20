@@ -1003,10 +1003,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         const uiFontSize = Number(c.fontSize) || Number(captionSize) || 48;
         const proportionalSize = Math.round((uiFontSize / 600) * playResY);
 
-        // Map font filename to actual internal ASS FontName to prevent libass fallback
+        const textValue = c.emoji ? `${c.text} ${c.emoji}` : String(c.text || '');
+        const hasJapaneseKana = /[\u3040-\u30ff\uff66-\uff9f]/.test(textValue);
+        const hasKoreanHangul = /[\uac00-\ud7af\u1100-\u11ff]/.test(textValue);
+        const hasCjkIdeograph = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(textValue);
+
+        // Map font filename to actual internal ASS FontName to prevent libass fallback.
+        // Latin fonts (Roboto, Montserrat, Oswald, Bebas Neue) lack CJK glyphs and
+        // render tofu boxes; switch automatically to system Noto Sans CJK for CJK text.
         const uiFontFamily = (!c.isTitle && brandKit?.fontUrl) ? 'NexusBrand' : (c.fontFamily || captionFont || 'Inter-Black');
         let assFontName = uiFontFamily;
-        if (uiFontFamily.includes('Roboto')) assFontName = 'Roboto';
+        if (hasJapaneseKana) assFontName = 'Noto Sans CJK JP';
+        else if (hasKoreanHangul) assFontName = 'Noto Sans CJK KR';
+        else if (hasCjkIdeograph) assFontName = 'Noto Sans CJK SC';
+        else if (uiFontFamily.includes('Roboto')) assFontName = 'Roboto';
         else if (uiFontFamily.includes('Montserrat')) assFontName = 'Montserrat';
         else if (uiFontFamily.includes('Bebas')) assFontName = 'Bebas Neue';
         else if (uiFontFamily.includes('Oswald')) assFontName = 'Oswald';
@@ -1045,7 +1055,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           .replace(/{/g, '\\{')
           .replace(/}/g, '\\}')
           .replace(/\r?\n/g, '\\N');
-        const textValue = c.emoji ? `${c.text} ${c.emoji}` : String(c.text || '');
         const encodedRetentionMatch = textValue.match(/^(.*)\[\[([^\]]+)\]\](.*)$/);
         const retentionParts = c.retentionWords?.length
           ? c.retentionWords.map((word, index) => ({ word, active: index === c.activeWordIndex }))
@@ -1056,12 +1065,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 ...encodedRetentionMatch[3].trim().split(/\s+/).filter(Boolean).map(word => ({ word, active: false })),
               ]
             : null;
+        const retentionJoiner = (hasJapaneseKana || hasCjkIdeograph) ? '' : ' ';
         const textStr = retentionParts?.length
           ? retentionParts.map(({ word, active }) => {
               const toAssColor = (hexColor: string) => `&H00${hexColor.substring(5, 7)}${hexColor.substring(3, 5)}${hexColor.substring(1, 3)}&`;
               const color = active ? toAssColor(brandKit?.secondaryColor || '#FFD400') : toAssColor(brandKit?.primaryColor || '#FFFFFF');
               return `{\\c${color}}${escapeAssText(word)}`;
-            }).join(' ')
+            }).join(retentionJoiner)
           : escapeAssText(textValue);
 
         assContent += `Dialogue: 0,${startTime},${endTime},Default,,0,0,0,,${tags}${textStr}\n`;
