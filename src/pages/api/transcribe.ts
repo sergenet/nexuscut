@@ -6,6 +6,7 @@ import path from 'path';
 import { exec } from 'child_process';
 import util from 'util';
 import prisma from '@/lib/prisma';
+import { restoreJapanesePunctuation } from '@/lib/japanesePunctuation';
 import ffmpegPath from 'ffmpeg-static';
 
 export const config = {
@@ -94,12 +95,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const stat = fs.statSync(tempAudioPath);
     if (stat.size === 0) throw new Error("Extracted audio is empty.");
 
-    const transcription = await openai.audio.transcriptions.create({
+    const transcription = restoreJapanesePunctuation(await openai.audio.transcriptions.create({
       file: fs.createReadStream(tempAudioPath),
       model: 'whisper-1',
       response_format: 'verbose_json',
       timestamp_granularities: ['word'],
-    });
+    }));
 
     // Increment Usage
     try {
