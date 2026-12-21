@@ -21,6 +21,51 @@ const upload = multer({ dest: os.tmpdir() });
 
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
+const JAPANESE_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+const HAS_PUNCTUATION_RE = /[、。！？!?]$/;
+const SENTENCE_FINAL_RE = /(?:です|ます|でした|ました|ません|ませんでした|でしょう|ましょう|ください|なさい)$/;
+const CLAUSE_CONTINUATION_RE = /^(?:が|けど|けれど|けれども|から|ので|のに|し|て|で|と|ば|なら|たり|ながら|つつ)$/;
+const SENTENCE_STARTER_RE = /^(?:でも|しかし|だから|では|じゃあ|じゃ|まあ|まず|そして|それで|ところで|また|なお|ただし|つまり|一方)$/;
+
+// Whisper sometimes returns Japanese word tokens with sentence punctuation
+// missing or detached. Restore 。 after clear sentence endings and 、 after
+// sentence-initial conjunctions so caption grouping breaks on sentences.
+function restoreJapanesePunctuation(transcription) {
+  const words = transcription && transcription.words;
+  if (!Array.isArray(words) || words.length === 0) return transcription;
+  const tokens = words.map((word) => String((word && word.word) || '').trim());
+  const isJapanese = transcription.language === 'ja'
+    || JAPANESE_RE.test(`${transcription.text || ''}${tokens.join('')}`);
+  if (!isJapanese) return transcription;
+
+  const outputs = [...tokens];
+  for (let index = 0; index < outputs.length; index++) {
+    let token = outputs[index];
+    if (!token) continue;
+
+    if (!HAS_PUNCTUATION_RE.test(token) && SENTENCE_FINAL_RE.test(token)) {
+      const next = tokens[index + 1] || '';
+      const nextBare = next.replace(/[、。！？!?]/g, '');
+      const followedByPunctuation = /^[、。！？!?]/.test(next);
+      const continuesClause = CLAUSE_CONTINUATION_RE.test(nextBare);
+      if (!followedByPunctuation && !continuesClause) token += '。';
+    }
+
+    if (!HAS_PUNCTUATION_RE.test(token) && SENTENCE_STARTER_RE.test(token)) {
+      const previous = index > 0 ? outputs[index - 1] : '';
+      if (index === 0 || /[。！？!?]$/.test(previous)) token += '、';
+    }
+
+    outputs[index] = token;
+  }
+
+  words.forEach((word, index) => {
+    word.word = outputs[index];
+  });
+  transcription.text = outputs.join('');
+  return transcription;
+}
+
 // Full video transcription with ffmpeg audio extraction - NO size limits here!
 app.post('/api/transcribe', upload.single('file'), async (req, res) => {
   const tempVideoPath = req.file ? req.file.path : null;
@@ -44,12 +89,12 @@ app.post('/api/transcribe', upload.single('file'), async (req, res) => {
     if (stat.size === 0) throw new Error('Extracted audio is empty.');
 
     console.log('Sending to Whisper API...');
-    const transcription = await openai.audio.transcriptions.create({
+    const transcription = restoreJapanesePunctuation(await openai.audio.transcriptions.create({
       file: fs.createReadStream(tempAudioPath),
       model: 'whisper-1',
       response_format: 'verbose_json',
       timestamp_granularities: ['word'],
-    });
+    }));
 
     res.json({ transcription });
   } catch (error) {
