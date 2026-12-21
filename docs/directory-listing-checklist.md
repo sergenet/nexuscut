@@ -31,7 +31,7 @@ Do not resubmit. These already exist; the useful action is claiming/verifying, n
 | G2 | g2.com/sellers/nexuscut | Listed, 0 reviews, unclaimed | Claim free vendor profile (business email / LinkedIn) |
 | Capterra | capterra.com/p/10304166/NexusCut (+ UK) | Listed, unclaimed, 0 reviews | Claim via Capterra vendor portal (also controls GetApp / Software Advice) |
 | Software Advice | softwareadvice.com/product/811492-NexusCut | Listed (Capterra network) | Covered by Capterra vendor claim |
-| AlternativeTo | alternativeto.net/software/nexuscut/ | **Pending submission** (Dec 4, 2026, normal queue, waiting 14 days; visible only to submitter) — details verified accurate Dec 19: Online + SaaS only, Freemium, browser-based description | Do not resubmit. Wait for review, or optional $19 priority review (not required). After approval: competitor pages → Contribute → Suggest Alternatives |
+| AlternativeTo | alternativeto.net/software/nexuscut/ | **Pending submission** (Dec 4, 2026, normal queue, waiting 14 days; visible only to submitter) — details verified accurate Dec 19; **icon and screenshot refreshed Dec 19** (NC scissor mark + real NexusCut editor) | Do not resubmit. Wait for review, or optional $19 priority review (not required). After approval: competitor pages → Contribute → Suggest Alternatives |
 | tokenfly.club, startuphub.ai, etc. | Small AI directories | Already listed | Leave alone |
 
 ## 2. Filtered out — not eligible / not worth it
@@ -134,8 +134,9 @@ Remaining actions (nothing to fill in now):
 - [ ] Wait for the free queue (their notice says it is very long — no timeline promised). The page offers **Priority review $19** and **We finish it $29** — optional, not required; skip unless you decide otherwise.
 - [ ] After approval: open each competitor page (CapCut, Descript, Kapwing, VEED.IO, Opus Clip, Submagic) → **Contribute** → **Suggest Alternatives** → NexusCut. (This is what brings visitors from competitor pages.)
 - [x] Logo/icon **replaced Dec 19, 2026**: uploaded `mobile/assets/play-store-icon-512.png` (512×512 NC scissor mark — same icon sent to Crunchbase) via Contribute → Edit / Update Information → Application Icon, then clicked **Submit your changes**. Pending page now shows the new icon asset `https://img.alternativeto.net/icons/140/jpeg/nexuscut_418063.webp` (checked visually — dark navy NC scissor mark; replaced the earlier `nexuscut_391332.png`). Page now says "last updated Dec 19, 2026". Screenshot attached: `nexuscut_555409_full.jpg`.
-- [ ] Optional polish later: check screenshots/description via **Contribute → Edit / Update Information** (`/manage-item/?id=c08345cd-8c68-41c8-a392-4f5dbea2f25d`) or the live page once approved.
-- **Status:** Pending — submitted Dec 4, 2026, normal queue; icon correct (NC scissor logo)
+- [x] Screenshot **replaced Dec 19, 2026**: removed the old CapCut-style placeholder mockup via **Delete all screenshots**, uploaded the refreshed real editor capture `public/assets/nexuscut-web-editor.png` with description "NexusCut browser video editor with multitrack timeline", and clicked **Submit your changes**. Pending page now serves the new screenshot asset `https://img.alternativeto.net/s/309x197/jpeg/nexuscut_981877_full.png` (verified visually — real NexusCut editor with the Project Name bar and no competitor UI).
+- [ ] Optional polish later: add the remaining brand-kit screenshots (`web-scriptcut.png`, `web-smart-cut-captions.png`, mobile mockups) via **Contribute → Edit / Update Information** (`/manage-item/?id=c08345cd-8c68-41c8-a392-4f5dbea2f25d`) or the live page once approved.
+- **Status:** Pending — submitted Dec 4, 2026, normal queue; icon and screenshot correct (NC scissor logo + real NexusCut editor)
 
 ### 3. Crunchbase — company profile
 - [x] **[You]** Register at https://www.crunchbase.com/register — done Dec 19, 2026 with **contact@nexuscut.io** (email/password form, not Google).
@@ -153,13 +154,15 @@ Remaining actions (nothing to fill in now):
 - **Note:** account email is **contact@nexuscut.io** (not support@).
 
 ### 4. Indie Hackers — product page
-- [ ] **[You]** Sign up at https://www.indiehackers.com (Google or email).
+- [x] Product page live at https://www.indiehackers.com/product/nexuscut-io (checked Dec 19, 2026).
+- [x] Screenshots verified Dec 19, 2026: the three gallery images are the refreshed brand-kit assets (`web-scriptcut.png`, `web-smart-cut-captions.png`, `web-editor.png`), not the old placeholder mockups — no upload needed.
+- [ ] **[You]** Sign in (Google or email) only if editing the listing later; the edit page requires a signed-in session.
 - [ ] **[Me]** Go to Products → **Add your product** (https://www.indiehackers.com/products/new): product name "NexusCut", tagline ≤60 chars, URL `https://nexuscut.io`, logo ≥200×200 (`mobile/assets/play-store-icon-512.png`).
 - [ ] **[Me]** On the edit page: description written first-person (why you built it, current stage, pricing), category tags, start date, founders (Serge Shammas), business model (Subscription), team size, funding (bootstrapped).
 - [ ] **[You]** Publish. Optional: connect Stripe for a verified revenue badge.
 - [ ] **[Me]** Optional follow-up: draft one genuine update/story post for the Build Board (new accounts need posting access granted by moderators; do not lead with promotional copy).
 - **Notes:** Link is nofollow (`rel="nofollow noopener"`). The value is the community and a permanent product record; the page alone sends little traffic.
-- **Status:** ______________________
+- **Status:** ✅ Live — refreshed brand-kit screenshots already in place (verified Dec 19, 2026)
 
 ### 5. Wellfound — company profile (bonus)
 - [ ] **[You]** Create a personal account at https://wellfound.com and complete the onboarding.
@@ -191,7 +194,7 @@ Remaining actions (nothing to fill in now):
 | SaaSHub verify | Dec 19, 2026 | (verified via email/link outside panel) | ✅ Verified — Visit website now followed | https://www.saashub.com/nexuscut | Optional listing edits; re-confirm quarterly when SaaSHub emails |
 | AlternativeTo | Dec 4, 2026 | Serge-Sarkis-Shammas | Pending review (normal queue, waiting 14 days on Dec 19); details verified accurate — no resubmit | /software/nexuscut/ (pending, submitter-only) | Check My submissions occasionally; after approval suggest alternatives |
 | Crunchbase | Dec 19, 2026 | contact@nexuscut.io | ✅ Created, HQ Los Angeles CA US, claimed/verified (My Verified Companies: NexusCut), logo uploaded (NC scissor mark, play-store-icon-512.png) | https://www.crunchbase.com/organization/nexuscut | Complete — periodic check |
-| Indie Hackers | | | | | |
+| Indie Hackers | Dec 5, 2026 | sergenet | ✅ Live; three refreshed brand-kit screenshots verified Dec 19 | https://www.indiehackers.com/product/nexuscut-io | Periodic check |
 | Wellfound | | | | | |
 | SourceForge | | | | | |
 
@@ -337,6 +340,8 @@ Claim at https://www.capterra.com/vendors/ (vendor portal; free; use a business 
 - **Categories:** Video Editing Software (primary); leave secondary categories unless obviously wrong.
 
 ### G2
+**Dec 19, 2026 blocker:** direct access from the shared browser and server-side fetches return G2's DataDome "Access is temporarily restricted" page (403), and there is no signed-in G2 seller session. The profile is unclaimed with no editable screenshots — claiming the vendor profile is required before the refreshed brand-kit media can be uploaded. (Capterra still shows an old placeholder thumbnail; its claim flow below is the way to replace it.)
+
 Claim at https://www.g2.com/sellers/nexuscut (free seller profile; business email or LinkedIn sign-in).
 
 **What's already right** — the product description on G2 is accurate: *"NexusCut is a browser-based multitrack video editor built for creators making short-form videos..."*, and pricing ($0 / $12 / $29 / $49 with the 10 exports, 720p, no-watermark free tier) matches. LinkedIn is already linked on the seller page.
