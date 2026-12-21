@@ -8,6 +8,7 @@
     "start": "node server.js",
     "lint": "eslint",
     "test": "node --test scripts/tests/error-watch-heartbeat.test.js",
+    "smoke:japanese-editor": "node scripts/tests/live-japanese-editor-smoke.mjs",
     "migrate:creator-tier": "node scripts/migrate-creator-tier.js",
     "postinstall": "prisma generate && prisma db push"
   },

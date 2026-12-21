@@ -331,7 +331,14 @@ export default function Canvas() {
                 : null;
             // Japanese/Chinese words carry no spaces between tokens; keep the
             // preview identical to the FFmpeg export's retentionJoin.
-            const retentionJoiner = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/.test(textSeg.retentionWords?.join('') || textSeg.text || '') ? '' : ' ';
+            const isCjkText = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/.test(textSeg.retentionWords?.join('') || textSeg.text || '');
+            const retentionJoiner = isCjkText ? '' : ' ';
+            // Portrait CJK captions need more characters per line: Japanese
+            // phrases are long and dense, and at the landscape/default size
+            // they wrap into three cramped lines on a 9:16 canvas.
+            const isPortraitJapaneseCaption = textSeg.name === 'Caption' && aspectRatio === '9:16' && isCjkText;
+            const captionWidth = isPortraitJapaneseCaption ? '96%' : '90%';
+            const captionFontScale = isPortraitJapaneseCaption ? 0.72 : 1;
             const shadow = textSeg.textShadow
               ? `${textSeg.shadowColor || 'rgba(0,0,0,0.8)'} 0px 2px ${textSeg.shadowBlur ?? 8}px`
               : 'none';
@@ -352,9 +359,9 @@ export default function Canvas() {
                   left: `${textSeg.x ?? 50}%`,
                   top: `${textSeg.y ?? 50}%`,
                   transform: `translate(${textSeg.textAlign === 'left' ? '0%' : textSeg.textAlign === 'right' ? '-100%' : '-50%'}, -50%)`,
-                  width: '90%',
+                  width: captionWidth,
                   fontFamily: textSeg.name === 'Caption' && brandKit?.fontUrl ? '"Nexus Brand", sans-serif' : textSeg.fontFamily ? `"${textSeg.fontFamily}", sans-serif` : '"Inter", sans-serif',
-                  fontSize: `${Math.round((textSeg.fontSize || 64) * previewScale)}px`,
+                  fontSize: `${Math.round((textSeg.fontSize || 64) * previewScale * captionFontScale)}px`,
                   color: textSeg.name === 'Caption' ? (brandKit?.primaryColor || textSeg.color || '#ffffff') : (textSeg.color || '#ffffff'),
                   fontWeight: textSeg.bold ? 'bold' : 'normal',
                   fontStyle: textSeg.italic ? 'italic' : 'normal',
@@ -364,7 +371,7 @@ export default function Canvas() {
                   textShadow: shadow,
                   ...textStroke,
                   zIndex: isSelected ? 40 : 20,
-                  maxWidth: '90%',
+                  maxWidth: captionWidth,
                 }}
               >
                 {isSelected && !isPlaying && (

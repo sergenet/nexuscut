@@ -1001,12 +1001,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         // A font size of 48 in a 600px window is roughly 8% of the height.
         // We'll calculate proportional ASS font size based on PlayResY.
         const uiFontSize = Number(c.fontSize) || Number(captionSize) || 48;
-        const proportionalSize = Math.round((uiFontSize / 600) * playResY);
-
         const textValue = c.emoji ? `${c.text} ${c.emoji}` : String(c.text || '');
         const hasJapaneseKana = /[\u3040-\u30ff\uff66-\uff9f]/.test(textValue);
         const hasKoreanHangul = /[\uac00-\ud7af\u1100-\u11ff]/.test(textValue);
         const hasCjkIdeograph = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(textValue);
+        // Match the editor preview: on 9:16, Japanese captions use a smaller
+        // proportional font so a phrase fits in two readable lines instead of
+        // three cramped ones.
+        const isPortraitJapaneseCaption = playResY > playResX && !c.isTitle && (hasJapaneseKana || hasCjkIdeograph);
+        const portraitFontScale = isPortraitJapaneseCaption ? 0.72 : 1;
+        const proportionalSize = Math.round((uiFontSize * portraitFontScale / 600) * playResY);
 
         // Map font filename to actual internal ASS FontName to prevent libass fallback.
         // Latin fonts (Roboto, Montserrat, Oswald, Bebas Neue) lack CJK glyphs and
@@ -1046,6 +1050,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         // edge for left-aligned text, center for centered text, and right edge
         // for right-aligned text. Y is the vertical center of the text block.
         const alignment = c.textAlign === 'left' ? 4 : c.textAlign === 'right' ? 6 : 5;
+        // Centered portrait Japanese captions wrap inside the same 96% column
+        // as the editor preview rather than the full frame width.
+        const wrapMargin = isPortraitJapaneseCaption && alignment === 5 ? Math.round(playResX * 0.02) : 0;
         const tags = `{\\an${alignment}\\pos(${posX},${posY})\\c${assColor}\\3c${outlineColor}\\bord${outline}\\shad${shadow}\\fsp${spacing}\\fs${proportionalSize}\\fn${assFontName}${weight}${italic}${pop}${fadeOut}}`;
         // ASS uses \N for a line break. Writing a literal newline would end
         // the Dialogue instruction, which is why multi-line Body text used to
@@ -1074,7 +1081,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             }).join(retentionJoiner)
           : escapeAssText(textValue);
 
-        assContent += `Dialogue: 0,${startTime},${endTime},Default,,0,0,0,,${tags}${textStr}\n`;
+        assContent += `Dialogue: 0,${startTime},${endTime},Default,,${wrapMargin},${wrapMargin},0,,${tags}${textStr}\n`;
       });
 
       const assPath = path.join(tempDir, `subs_${id}.ass`);

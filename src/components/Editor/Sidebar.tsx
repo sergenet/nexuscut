@@ -822,7 +822,8 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         const CJK_PHRASE_SOFT_MAX = 19;
         const isShortJapaneseSuffix = (token: string): boolean => {
           const bare = token.replace(/[、。！？，．,.!?;:）」』】]+$/g, '');
-          return /^(?:です|ます|でした|ました|ません|ませんでした|ましょう|でしょう|ください|ない|なかった|たい|たかった|てる|てます|ている|ています|れる|られる|せる|させる|から|まで|より|など|だけ|しか|くらい|ぐらい|ほど|こそ|って|は|が|を|に|で|と|も|へ|や|の|か|ね|よ|な|わ)$/.test(bare);
+          return /^(?:です|ます|でした|ました|ません|ませんでした|ましょう|でしょう|ください|ない|なかった|たい|たかった|てる|てます|ている|ています|れる|られる|せる|させる|から|まで|より|など|だけ|しか|くらい|ぐらい|ほど|こそ|って|は|が|を|に|で|と|も|へ|や|の|か|ね|よ|な|わ)$/.test(bare)
+            || /(?:です|ます|でした|ました|ません|ませんでした|ましょう|でしょう|ください|なさい)$/.test(bare);
         };
         const joinCaptionTokens = (tokens: string[]): string => {
           let out = '';
