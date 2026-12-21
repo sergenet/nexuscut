@@ -252,12 +252,14 @@ export default function GrowthModeWizard({ onClose }: GrowthModeWizardProps) {
       // phrase must be measured in visible characters and joined without
       // spaces; otherwise every highlight flashes for 2-3 characters.
       const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
-      // Do not orphan a short hiragana suffix (ます。, です, a particle) on its
-      // own caption line just because the phrase crossed 16 characters.
+      // Do not orphan a grammatical ending (ます。, です, a particle) on its own
+      // caption line just because the phrase crossed 16 characters. Keep this
+      // an explicit list: short words like でも or この also start sentences
+      // and must not be pulled onto the previous caption.
       const CJK_PHRASE_SOFT_MAX = 19;
-      const isShortHiraganaSuffix = (token: string): boolean => {
+      const isShortJapaneseSuffix = (token: string): boolean => {
         const bare = token.replace(/[、。！？，．,.!?;:）」』】]+$/g, '');
-        return bare.length > 0 && bare.length <= 3 && /^[\u3040-\u309f\u30fc]+$/.test(bare);
+        return /^(?:です|ます|でした|ました|ません|ませんでした|ましょう|でしょう|ください|ない|なかった|たい|たかった|てる|てます|ている|ています|れる|られる|せる|させる|から|まで|より|など|だけ|しか|くらい|ぐらい|ほど|こそ|って|は|が|を|に|で|と|も|へ|や|の|か|ね|よ|な|わ)$/.test(bare);
       };
       const joinTimelineWords = (words: string[]): string => {
         let out = '';
@@ -280,7 +282,7 @@ export default function GrowthModeWizard({ onClose }: GrowthModeWizardProps) {
           const candidate = joinTimelineWords([...phrase.words.map(w => w.text), word.text]);
           const isCjk = CJK_RE.test(candidate);
           const overSoftLimit = candidate.length > 16;
-          const allowSuffixOverflow = candidate.length <= CJK_PHRASE_SOFT_MAX && isShortHiraganaSuffix(word.text);
+          const allowSuffixOverflow = candidate.length <= CJK_PHRASE_SOFT_MAX && isShortJapaneseSuffix(word.text);
           const tooLong = isCjk ? overSoftLimit && !allowSuffixOverflow : phrase.words.length >= 4;
           const hasPause = word.start - phrase.end > (isCjk ? 0.45 : 0.6);
           if (hasPause || tooLong) finishPhrase();

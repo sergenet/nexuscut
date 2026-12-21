@@ -1795,12 +1795,13 @@ export default function Editor() {
       const CJK_NO_SPACE_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
       const SENTENCE_END_RE = /[.!?。！？]$/;
       const CLAUSE_END_RE = /[,;、，；]$/;
-      // Keep short hiragana suffixes and particles with the phrase rather than
-      // breaking just before them when it crosses 16 characters.
+      // Keep grammatical endings and particles with the phrase rather than
+      // breaking just before them when it crosses 16 characters. Keep this an
+      // explicit list so sentence-starting words like でも/この stay separate.
       const CJK_PHRASE_SOFT_MAX = 19;
-      const isShortHiraganaSuffix = (token: string): boolean => {
+      const isShortJapaneseSuffix = (token: string): boolean => {
         const bare = token.replace(/[、。！？，．,.!?;:）」』】]+$/g, '');
-        return bare.length > 0 && bare.length <= 3 && /^[\u3040-\u309f\u30fc]+$/.test(bare);
+        return /^(?:です|ます|でした|ました|ません|ませんでした|ましょう|でしょう|ください|ない|なかった|たい|たかった|てる|てます|ている|ています|れる|られる|せる|させる|から|まで|より|など|だけ|しか|くらい|ぐらい|ほど|こそ|って|は|が|を|に|で|と|も|へ|や|の|か|ね|よ|な|わ)$/.test(bare);
       };
       const joinTokens = (tokens: string[]) => {
         let out = '';
@@ -1829,7 +1830,7 @@ export default function Editor() {
         const candidate = currentGroup ? joinTokens([...currentGroup.words, token]) : token;
         const isCjk = CJK_NO_SPACE_RE.test(candidate);
         const overSoftLimit = candidate.length > 16;
-        const allowSuffixOverflow = candidate.length <= CJK_PHRASE_SOFT_MAX && isShortHiraganaSuffix(token);
+        const allowSuffixOverflow = candidate.length <= CJK_PHRASE_SOFT_MAX && isShortJapaneseSuffix(token);
         const isTooLong = currentGroup
           ? (isCjk ? overSoftLimit && !allowSuffixOverflow : currentGroup.words.length >= 5 || candidate.length > 32)
           : false;

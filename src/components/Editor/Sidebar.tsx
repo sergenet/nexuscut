@@ -815,12 +815,14 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
         const SENTENCE_END_RE = /[.!?。！？]$/;
         const CLAUSE_END_RE = /[,;、，；]$/;
         // Allow a phrase to run slightly past 16 characters when the only
-        // overflow is a short hiragana suffix (ます。, です, a particle). Cutting
+        // overflow is a grammatical ending (ます。, です, a particle). Cutting
         // before it leaves an awkward one- or two-character caption behind.
+        // Keep this an explicit list: short words like でも or この also start
+        // sentences and must not be pulled onto the previous caption.
         const CJK_PHRASE_SOFT_MAX = 19;
-        const isShortHiraganaSuffix = (token: string): boolean => {
+        const isShortJapaneseSuffix = (token: string): boolean => {
           const bare = token.replace(/[、。！？，．,.!?;:）」』】]+$/g, '');
-          return bare.length > 0 && bare.length <= 3 && /^[\u3040-\u309f\u30fc]+$/.test(bare);
+          return /^(?:です|ます|でした|ました|ません|ませんでした|ましょう|でしょう|ください|ない|なかった|たい|たかった|てる|てます|ている|ています|れる|られる|せる|させる|から|まで|より|など|だけ|しか|くらい|ぐらい|ほど|こそ|って|は|が|を|に|で|と|も|へ|や|の|か|ね|よ|な|わ)$/.test(bare);
         };
         const joinCaptionTokens = (tokens: string[]): string => {
           let out = '';
@@ -856,7 +858,7 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
           // Japanese/Chinese transcripts arrive from Whisper as short 1-2 char
           // tokens without spaces, so group by ~16 visible characters instead of 5 tokens.
           const overSoftLimit = candidateText.length > 16;
-          const allowSuffixOverflow = candidateText.length <= CJK_PHRASE_SOFT_MAX && isShortHiraganaSuffix(word.text);
+          const allowSuffixOverflow = candidateText.length <= CJK_PHRASE_SOFT_MAX && isShortJapaneseSuffix(word.text);
           const isTooLong = phrase
             ? (isCjkPhrase
                 ? overSoftLimit && !allowSuffixOverflow
