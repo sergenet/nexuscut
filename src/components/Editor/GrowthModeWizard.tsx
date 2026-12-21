@@ -252,6 +252,13 @@ export default function GrowthModeWizard({ onClose }: GrowthModeWizardProps) {
       // phrase must be measured in visible characters and joined without
       // spaces; otherwise every highlight flashes for 2-3 characters.
       const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
+      // Do not orphan a short hiragana suffix (ます。, です, a particle) on its
+      // own caption line just because the phrase crossed 16 characters.
+      const CJK_PHRASE_SOFT_MAX = 19;
+      const isShortHiraganaSuffix = (token: string): boolean => {
+        const bare = token.replace(/[、。！？，．,.!?;:）」』】]+$/g, '');
+        return bare.length > 0 && bare.length <= 3 && /^[\u3040-\u309f\u30fc]+$/.test(bare);
+      };
       const joinTimelineWords = (words: string[]): string => {
         let out = '';
         for (const raw of words) {
@@ -272,7 +279,9 @@ export default function GrowthModeWizard({ onClose }: GrowthModeWizardProps) {
         if (phrase) {
           const candidate = joinTimelineWords([...phrase.words.map(w => w.text), word.text]);
           const isCjk = CJK_RE.test(candidate);
-          const tooLong = isCjk ? candidate.length > 16 : phrase.words.length >= 4;
+          const overSoftLimit = candidate.length > 16;
+          const allowSuffixOverflow = candidate.length <= CJK_PHRASE_SOFT_MAX && isShortHiraganaSuffix(word.text);
+          const tooLong = isCjk ? overSoftLimit && !allowSuffixOverflow : phrase.words.length >= 4;
           const hasPause = word.start - phrase.end > (isCjk ? 0.45 : 0.6);
           if (hasPause || tooLong) finishPhrase();
         }

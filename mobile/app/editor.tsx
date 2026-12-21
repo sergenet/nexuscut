@@ -1795,6 +1795,13 @@ export default function Editor() {
       const CJK_NO_SPACE_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
       const SENTENCE_END_RE = /[.!?。！？]$/;
       const CLAUSE_END_RE = /[,;、，；]$/;
+      // Keep short hiragana suffixes and particles with the phrase rather than
+      // breaking just before them when it crosses 16 characters.
+      const CJK_PHRASE_SOFT_MAX = 19;
+      const isShortHiraganaSuffix = (token: string): boolean => {
+        const bare = token.replace(/[、。！？，．,.!?;:）」』】]+$/g, '');
+        return bare.length > 0 && bare.length <= 3 && /^[\u3040-\u309f\u30fc]+$/.test(bare);
+      };
       const joinTokens = (tokens: string[]) => {
         let out = '';
         for (const raw of tokens) {
@@ -1821,8 +1828,10 @@ export default function Editor() {
         const hasPause = currentGroup ? w.start - currentGroup.end > 0.45 : false;
         const candidate = currentGroup ? joinTokens([...currentGroup.words, token]) : token;
         const isCjk = CJK_NO_SPACE_RE.test(candidate);
+        const overSoftLimit = candidate.length > 16;
+        const allowSuffixOverflow = candidate.length <= CJK_PHRASE_SOFT_MAX && isShortHiraganaSuffix(token);
         const isTooLong = currentGroup
-          ? (isCjk ? candidate.length > 16 : currentGroup.words.length >= 5 || candidate.length > 32)
+          ? (isCjk ? overSoftLimit && !allowSuffixOverflow : currentGroup.words.length >= 5 || candidate.length > 32)
           : false;
         const lastWord = currentGroup ? currentGroup.words[currentGroup.words.length - 1] : '';
         const isMidComma = currentGroup
