@@ -248,15 +248,38 @@ export default function GrowthModeWizard({ onClose }: GrowthModeWizardProps) {
         throw new Error('Growth Mode stopped because this rerun would remove most of the existing transcript. The original timeline was left unchanged.');
       }
       type TimelineWord = { text: string; start: number; end: number };
+      // Whisper returns Japanese/Chinese as short space-less tokens, so the
+      // phrase must be measured in visible characters and joined without
+      // spaces; otherwise every highlight flashes for 2-3 characters.
+      const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
+      const joinTimelineWords = (words: string[]): string => {
+        let out = '';
+        for (const raw of words) {
+          const token = raw.trim();
+          if (!token) continue;
+          if (!out) { out = token; continue; }
+          const prevChar = out[out.length - 1];
+          const nextChar = token[0];
+          const noSpace = CJK_RE.test(prevChar) || CJK_RE.test(nextChar) || /^[、。！？，．,.!?;:）」』】]/.test(nextChar) || /[（「『【]$/.test(prevChar);
+          out += noSpace ? token : ` ${token}`;
+        }
+        return out;
+      };
       const phrases: { words: TimelineWord[]; start: number; end: number }[] = [];
       let phrase: { words: TimelineWord[]; start: number; end: number } | null = null;
       const finishPhrase = () => { if (phrase) phrases.push(phrase); phrase = null; };
       timelineWords.forEach(word => {
-        if (phrase && (word.start - phrase.end > 0.6 || phrase.words.length >= 4)) finishPhrase();
+        if (phrase) {
+          const candidate = joinTimelineWords([...phrase.words.map(w => w.text), word.text]);
+          const isCjk = CJK_RE.test(candidate);
+          const tooLong = isCjk ? candidate.length > 16 : phrase.words.length >= 4;
+          const hasPause = word.start - phrase.end > (isCjk ? 0.45 : 0.6);
+          if (hasPause || tooLong) finishPhrase();
+        }
         if (!phrase) phrase = { words: [], start: word.start, end: word.end };
         phrase.words.push(word);
         phrase.end = Math.max(phrase.end, word.end);
-        if (/[.!?]$/.test(word.text)) finishPhrase();
+        if (/[.!?。！？]$/.test(word.text)) finishPhrase();
       });
       finishPhrase();
 
@@ -268,7 +291,7 @@ export default function GrowthModeWizard({ onClose }: GrowthModeWizardProps) {
           const start = word.start;
           const end = Math.min(duration, Math.max(start + 0.12, nextWordStart - 0.02, word.end));
           if (end <= start) return;
-          const encodedText = retentionWords.map((captionWord, wordPosition) => wordPosition === wordIndex ? `[[${captionWord}]]` : captionWord).join(' ');
+          const encodedText = retentionWords.map((captionWord, wordPosition) => wordPosition === wordIndex ? `[[${captionWord}]]` : captionWord).join(CJK_RE.test(retentionWords.join('')) ? '' : ' ');
           captionSegments.push({
             id: crypto.randomUUID(), trackId: 'text-1', start, end, duration: end - start,
             type: 'text', name: 'Caption', text: encodedText, src: analysis.source,

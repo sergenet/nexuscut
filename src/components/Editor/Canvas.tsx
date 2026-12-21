@@ -329,6 +329,9 @@ export default function Canvas() {
                     ...encodedRetentionMatch[3].trim().split(/\s+/).filter(Boolean).map(word => ({ word, active: false })),
                   ]
                 : null;
+            // Japanese/Chinese words carry no spaces between tokens; keep the
+            // preview identical to the FFmpeg export's retentionJoin.
+            const retentionJoiner = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/.test(textSeg.retentionWords?.join('') || textSeg.text || '') ? '' : ' ';
             const shadow = textSeg.textShadow
               ? `${textSeg.shadowColor || 'rgba(0,0,0,0.8)'} 0px 2px ${textSeg.shadowBlur ?? 8}px`
               : 'none';
@@ -388,7 +391,7 @@ export default function Canvas() {
                 )}
                 <span className="inline-block">
                   {retentionParts?.length
-                    ? retentionParts.map((part, index) => <React.Fragment key={`${textSeg.id}-${index}`}><span style={{ color: part.active ? (brandKit?.secondaryColor || '#FFD400') : (brandKit?.primaryColor || '#FFFFFF'), fontSize: part.active ? '1.12em' : '1em' }}>{part.word}</span>{index < retentionParts.length - 1 ? ' ' : ''}</React.Fragment>)
+                    ? retentionParts.map((part, index) => <React.Fragment key={`${textSeg.id}-${index}`}><span style={{ color: part.active ? (brandKit?.secondaryColor || '#FFD400') : (brandKit?.primaryColor || '#FFFFFF'), fontSize: part.active ? '1.12em' : '1em' }}>{part.word}</span>{index < retentionParts.length - 1 ? retentionJoiner : ''}</React.Fragment>)
                     : hasVisibleText
                       ? textSeg.text
                       : <span className="opacity-45 italic">{textSeg.name ? `Type your ${textSeg.name.toLowerCase()}...` : 'Type text...'}</span>}
