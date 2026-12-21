@@ -153,3 +153,51 @@
 > You can drop clips straight into a multitrack timeline in your browser, record a voiceover directly on the track, auto-generate word-synced captions, and export MP4s with **no watermark** (up to 10 exports/month on the free tier).
 >
 > It's still an indie project I'm actively refining every week, so if you make Shorts, Reels, or TikToks and want to try it out, I'd genuinely appreciate any feedback on what's missing or broken!
+
+---
+
+## 4. Localization & Creator Outreach — Japan UGC Pilot
+
+**Idea:** Test a Japanese-language UGC pilot with **Japan UGC Creators** (Mil / Mildered Manrique, https://japanugc.com/) to reach Japanese short-form creators. The pilot asks a Japan-based editor to pick one useful moment from a longer recording and turn it into a vertical short using NexusCut.
+
+**Why it fits:** Japan is a priority short-form market, and NexusCut's word-by-word captions, Japanese language selection, and browser workflow can be shown in a native Japanese-language demo. The pitch is a small, low-commitment pilot (review two concepts first), not a full campaign.
+
+**Pilot approach:** Start with a **free Japanese test** on a comped Pro account (5 working days from access; report covers transcription/word timing, caption grouping/spacing, per-word highlighting, ScriptCut, and vertical export, with screenshots and sample exports). Only if the test passes, commission the **3-video pilot at the $600 / 12-month tier**. Require the content to show the actual Japanese NexusCut editing/caption workflow, not generic app footage. Agree on usage rights in writing before production.
+
+### Follow-up checklist before paying
+- [ ] **Concepts fit:** Do the two concepts clearly show a real NexusCut workflow (Japanese captions, ScriptCut, or vertical editing) and a problem our target user has?
+- [ ] **Price & scope:** Cost per video, total for three, what is included (scripting, filming, editing, captions), revision rounds, and delivery timeline.
+- [ ] **Usage rights:** Organic vs paid ads, whitelisting/creator handles, territory, duration, exclusivity, raw-footage access, and whether rights survive cancellation.
+- [ ] **Creator proof:** Japan-based creators with relevant short-form examples; check prior work and references, not just follower counts.
+- [ ] **Product accuracy:** Videos use current NexusCut UI and Japanese localization correctly; no outdated mockups or competitor branding.
+- [ ] **Approval process:** Who approves scripts/cuts, how many revisions are included, and what happens if a video misses the brief or performance target.
+- [ ] **Budget & test plan:** Start with one paid pilot video, set a clear success metric (views, clicks to nexuscut.io, signups), and only scale to three if the first performs.
+- [ ] **Go / no-go:** If any of price, rights, or product accuracy is unclear, pause and ask for written terms before paying.
+
+### Pricing tiers (quoted by Mil, Dec 2026)
+
+| Item | Price | Terms |
+| --- | --- | --- |
+| Japanese product test | $0 cash (comped Pro account) | 5 working days from access; 5-point report with screenshots and sample exports. Japan holiday 29 Dec–3 Jan: results before holiday only if access is sent this week, otherwise first week of January. |
+| 3 ad-ready videos — 12-month usage | **$600** ($200/video) | Organic + paid, all platforms, worldwide, 12 months from delivery. 50% at production start, 50% on delivery. One revision round per video (on-screen text/captions, pacing, trims, music, colour, caption styling, rearrangement — not re-filming, new concepts/scripts/scenes, or creator change). Includes the test fix pass? No — test is separate and free. |
+| 3 ad-ready videos — unlimited usage | $750 ($250/video) | Unlimited media, worldwide, no time limit, including recuts and stills. Mil agrees the 12-month tier is usually the sensible choice for an editing tool whose UI will change within a year. |
+| Spark Ads / whitelisting | +$300 ($100/video) | Not included in either tier. Requires the creator's separate written consent; handled by Japan UGC Creators. Japan disclosure rules add a PR label either way. |
+| Canvas UGC (30 videos/mo) | from $800/month | Japanese brand-owned account, one creator posting daily for a month. Defer until the 3-video angle is proven. |
+
+### Decision gate (go / no-go)
+
+1. **Free test is the hard gate.** Give Mil a comped Pro account now. Commission paid videos only if Japanese word timing, caption grouping/spacing, per-word highlighting, ScriptCut, and vertical export all hold up on real footage.
+2. **Partial pass → scope down.** If per-word highlighting is weak but the rest works, either decline or approve only the workflow concept ("One hour of recording, one video worth posting") where the hook does not depend on highlighting. Do not pay for a hook video whose hero feature looks broken.
+3. **Hard fail → stop.** If segmentation breaks captions/highlighting, decline videos and keep the free QA report. Cash spent: $0.
+4. **Budget cap if approved:** $600 one-time for the 12-month tier only. Skip unlimited usage ($750), Spark Ads (+$300), and Canvas UGC ($800/mo) until results justify them. No retainer or auto-renewal.
+
+### Payback and revenue expectations
+
+- This is a fixed-cost content/acquisition bet, not a revenue-share partnership. Mil's figures (Picsart account: 222k views/30d, 91.6% non-follower reach; unnamed AI client: second-best CPA, 3.5x budget increase) show execution capability, not a forecast for NexusCut.
+- **Break-even at list prices (Creator $12/mo, Pro $29/mo, Agency $49/mo):**
+  - $600 ≈ **21 Pro subscriber-months** — about 2 Pro subscribers retained for 12 months.
+  - $600 ≈ **50 Creator subscriber-months** — about 4–5 Creator subscribers retained for 12 months.
+  - $600 ≈ **12 Agency subscriber-months**.
+- Usage rights cover 12 months worldwide, organic and paid, so the same 3 videos keep working across paid social and NexusCut's own channels after delivery; cost per signup falls the longer they run.
+- **Worst case:** videos underperform and $600 is spent once, with a free Japanese QA report and three Japanese-language brand videos still usable organically.
+- **Measurement plan:** use a tracked link or promo code per video to attribute signups and estimate CPA against the $600. Review at 2–3 months before deciding on unlimited usage, Spark Ads, or Canvas UGC.
