@@ -63,6 +63,8 @@ import {
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 
 const MOBILE_TEXT_PLACEHOLDERS = new Set(['Headline', 'Subtitle', 'Body Text']);
+const JAPANESE_TEXT_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
+const PORTRAIT_JAPANESE_CAPTION_FONT_SCALE = 0.72;
 
 function sanitizeMobileFileBase(name: string, fallback: string): string {
   const trimmed = (name || '').trim();
@@ -96,6 +98,17 @@ function resolveMobileTextPlaceholderChange(prev: string, next: string): string 
   }
   return next;
 }
+function getMobileOutputDimensions(
+  aspectRatio: '16:9' | '9:16' | '1:1' | 'custom',
+  customWidth: string,
+  customHeight: string,
+): { width: number; height: number } {
+  return {
+    width: aspectRatio === 'custom' ? Number(customWidth) : aspectRatio === '9:16' ? 1080 : aspectRatio === '1:1' ? 1080 : 1920,
+    height: aspectRatio === 'custom' ? Number(customHeight) : aspectRatio === '9:16' ? 1920 : aspectRatio === '1:1' ? 1080 : 1080,
+  };
+}
+
 import { randomId } from '../lib/random-id';
 import { accountHeaders } from '../lib/account';
 import EmailSignIn from '../components/EmailSignIn';
@@ -1387,7 +1400,9 @@ export default function Editor() {
           fontSize: segment.fontSize,
           fontFamily: segment.fontFamily,
           color: segment.color,
-          isTitle: true,
+          // Auto captions use the server's caption path so portrait Japanese
+          // captions get the same two-line 0.72x sizing as the web editor.
+          isTitle: !segment.isCaption,
         })));
         fields.captions = JSON.stringify(captions);
 
@@ -1418,8 +1433,7 @@ export default function Editor() {
         }
         fields.audioFx = JSON.stringify(audioFxPayload);
         fields.brollSegments = '[]';
-        const outputWidth = aspectRatio === 'custom' ? Number(customWidth) : aspectRatio === '9:16' ? 1080 : aspectRatio === '1:1' ? 1080 : 1920;
-        const outputHeight = aspectRatio === 'custom' ? Number(customHeight) : aspectRatio === '9:16' ? 1920 : aspectRatio === '1:1' ? 1080 : 1080;
+        const { width: outputWidth, height: outputHeight } = getMobileOutputDimensions(aspectRatio, customWidth, customHeight);
         if (!Number.isFinite(outputWidth) || !Number.isFinite(outputHeight) || outputWidth < 16 || outputHeight < 16) {
           throw new Error('Enter valid export dimensions of at least 16 × 16 pixels.');
         }
@@ -1772,26 +1786,28 @@ export default function Editor() {
       if (!sourceMedia.src) throw new Error('The selected media has no readable source.');
       const response = await fetch(sourceMedia.src);
       const blob = await response.blob();
-      
-      const formData = new FormData();
-      formData.append('audio', blob, 'audio.webm');
-      
-      // Use the actual VPS backend origin when running on the web, or fallback to relative
-      const apiUrl = typeof window !== 'undefined' && window.location.origin 
-        ? `${window.location.origin}/api/transcribe`
-        : '/api/transcribe';
+
+      // /api/transcribe expects the raw media body (not multipart FormData)
+      // and answers with { transcription: { words } }.
+      const apiBase = Platform.OS === 'web' ? '' : (process.env.EXPO_PUBLIC_API_BASE_URL || 'https://nexuscut.io').replace(/\/$/, '');
+      const apiUrl = `${apiBase}/api/transcribe`;
 
       const apiResponse = await fetch(apiUrl, {
         method: 'POST',
-        body: formData
+        headers: { 'content-type': blob.type || 'application/octet-stream' },
+        body: blob,
       });
       
       if (!apiResponse.ok) {
         throw new Error('API failed with status ' + apiResponse.status);
       }
       
-      const data = await apiResponse.json() as { words?: CaptionWord[] };
-      const words = (data.words || []).filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.word?.trim());
+      const data = await apiResponse.json() as {
+        transcription?: { words?: CaptionWord[] };
+        words?: CaptionWord[];
+      };
+      const words = (data.transcription?.words || data.words || [])
+        .filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.word?.trim());
       const CJK_NO_SPACE_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]/;
       const SENTENCE_END_RE = /[.!?。！？]$/;
       const CLAUSE_END_RE = /[,;、，；]$/;
@@ -1857,6 +1873,7 @@ export default function Editor() {
           end: segEnd,
           duration: Math.max(0.2, segEnd - segStart),
           type: 'text',
+          isCaption: true,
           text: joinTokens(group.words),
           fontSize: 32,
           color: '#ffffff',
@@ -2009,6 +2026,9 @@ export default function Editor() {
       }
     }
   
+    const outputDimensions = getMobileOutputDimensions(aspectRatio, customWidth, customHeight);
+    const isPortraitOutput = outputDimensions.height > outputDimensions.width;
+
     return (
       <View style={styles.container}>
       {/* Global Drag Ghost Overlay (Native + Mobile Web) */}
@@ -2601,21 +2621,29 @@ export default function Editor() {
               {activePreviewMode === 'program' && (
                 <View style={[StyleSheet.absoluteFill, { overflow: 'hidden' }]} pointerEvents="none">
                   {tracks.map(track => 
-                    track.segments.filter(s => s.type === 'text' && currentTime >= s.start && currentTime <= s.end).map(textSeg => (
+                    track.segments.filter(s => s.type === 'text' && currentTime >= s.start && currentTime <= s.end).map(textSeg => {
+                      const isPortraitJapaneseCaption = Boolean(textSeg.isCaption)
+                        && isPortraitOutput
+                        && JAPANESE_TEXT_RE.test(textSeg.text || '');
+                      const captionWidth = isPortraitJapaneseCaption ? '96%' : '100%';
+                      const captionLeft: `${number}%` = `${(textSeg.xPosition ?? 50) - (isPortraitJapaneseCaption ? 48 : 50)}%`;
+                      const captionFontSize = Math.round((textSeg.fontSize || 32) * (isPortraitJapaneseCaption ? PORTRAIT_JAPANESE_CAPTION_FONT_SCALE : 1));
+                      return (
                       <View 
                         key={textSeg.id} 
                         style={{
                           position: 'absolute',
-                          width: '100%',
+                          width: captionWidth,
                           top: `${textSeg.yPosition ?? 50}%`,
-                          left: `${(textSeg.xPosition ?? 50) - 50}%`,
+                          left: captionLeft,
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
                       >
                         <Text style={{
                           color: textSeg.color || '#fff',
-                          fontSize: textSeg.fontSize || 32,
+                          fontSize: captionFontSize,
+                          width: isPortraitJapaneseCaption ? '100%' : undefined,
                           fontFamily: textSeg.fontFamily || 'sans-serif',
                           fontWeight: 'bold',
                           textAlign: 'center',
@@ -2626,7 +2654,8 @@ export default function Editor() {
                           {textSeg.text || ''}
                         </Text>
                       </View>
-                    ))
+                      );
+                    })
                   )}
                 </View>
               )}

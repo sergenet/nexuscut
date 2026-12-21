@@ -20,6 +20,7 @@ export interface TrackSegment {
   type: 'video' | 'audio' | 'text' | 'effect' | 'image' | 'live';
   src?: string; // Original media URI
   text?: string;
+  isCaption?: boolean; // auto-generated captions instead of manual title/text layers
   color?: string;
   fontSize?: number;
   fontFamily?: string;
