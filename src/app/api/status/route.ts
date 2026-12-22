@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { NextResponse } from 'next/server';
+import Stripe from 'stripe';
 
 /**
  * Whether the server's own watcher is still alive, and what it last saw.
@@ -32,6 +33,61 @@ const WATCHER_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 // Matches the watcher's own threshold: one missed night, plus the slack that
 // keeps a late run from flapping.
 const BACKUP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+// Checkout cannot start without a working live secret key, and an expired or
+// revoked key fails only when a customer reaches the paywall. Probe Stripe
+// through a short in-memory cache so the public status endpoint stays cheap
+// while a broken key still turns this check into a problem.
+const STRIPE_CHECK_TTL_MS = 10 * 60 * 1000;
+const STRIPE_PROBE_TIMEOUT_MS = 5000;
+
+type StripeCheck = {
+  at: number;
+  configured: boolean;
+  ok: boolean;
+  errorType: string | null;
+  statusCode: number | null;
+};
+
+let stripeCache: StripeCheck | null = null;
+
+async function checkStripeKey(): Promise<StripeCheck> {
+  const now = Date.now();
+  if (stripeCache && now - stripeCache.at < STRIPE_CHECK_TTL_MS) return stripeCache;
+
+  const key = process.env.STRIPE_SECRET_KEY;
+  if (!key) {
+    stripeCache = { at: now, configured: false, ok: false, errorType: 'missing_key', statusCode: null };
+    return stripeCache;
+  }
+
+  try {
+    const stripe = new Stripe(key, {
+      apiVersion: '2026-06-24.dahlia',
+      maxNetworkRetries: 0,
+      timeout: STRIPE_PROBE_TIMEOUT_MS,
+    });
+    await stripe.balance.retrieve();
+    stripeCache = { at: now, configured: true, ok: true, errorType: null, statusCode: null };
+  } catch (error) {
+    // Name the failure class only: Stripe errors can echo masked key details.
+    const failure = error as { type?: unknown; code?: unknown; statusCode?: unknown };
+    const errorType =
+      typeof failure.type === 'string'
+        ? failure.type
+        : typeof failure.code === 'string'
+          ? failure.code
+          : 'stripe_error';
+    stripeCache = {
+      at: now,
+      configured: true,
+      ok: false,
+      errorType,
+      statusCode: typeof failure.statusCode === 'number' ? failure.statusCode : null,
+    };
+  }
+  return stripeCache;
+}
 
 type Stored = {
   writtenAt?: unknown;
@@ -86,7 +142,15 @@ export async function GET() {
   const missing = Array.isArray(stored.cron?.missing) ? (stored.cron?.missing as string[]) : [];
   const reported = Array.isArray(stored.problems) ? (stored.problems as string[]) : [];
 
+  const stripeCheck = await checkStripeKey();
   const reasons: string[] = [];
+  if (!stripeCheck.ok) {
+    reasons.push(
+      !stripeCheck.configured
+        ? 'STRIPE_SECRET_KEY is not set, so checkout cannot start.'
+        : `Stripe rejected the live secret key (${stripeCheck.errorType}${stripeCheck.statusCode ? `, HTTP ${stripeCheck.statusCode}` : ''}). Checkout cannot start until STRIPE_SECRET_KEY is updated on the server.`
+    );
+  }
   if (watcherStale) {
     reasons.push(
       watcherAge === null
@@ -124,6 +188,13 @@ export async function GET() {
       status: typeof stored.heartbeat?.status === 'number' ? stored.heartbeat.status : null,
       lastAttemptAt:
         typeof stored.heartbeat?.lastAttemptAt === 'string' ? stored.heartbeat.lastAttemptAt : null,
+    },
+    stripe: {
+      configured: stripeCheck.configured,
+      ok: stripeCheck.ok,
+      errorType: stripeCheck.errorType,
+      statusCode: stripeCheck.statusCode,
+      checkedAt: new Date(stripeCheck.at).toISOString(),
     },
   });
 }
