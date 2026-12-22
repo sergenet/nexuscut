@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { View, Text, StyleSheet, TextInput, TouchableOpacity, ActivityIndicator, Linking, Platform } from 'react-native';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { requestEmailCode, verifyEmailCode } from '../lib/email-auth';
+import { supabase } from '../lib/supabase';
 
 /**
  * Sign in with the email address the customer already uses on nexuscut.io.
@@ -78,6 +79,8 @@ async function openMailApp(email: string): Promise<boolean> {
 export default function EmailSignIn({ onSignedIn }: { onSignedIn?: () => void | Promise<void> }) {
   const [step, setStep] = useState<'email' | 'sent' | 'code'>('email');
   const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [usePassword, setUsePassword] = useState(false);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -111,11 +114,79 @@ export default function EmailSignIn({ onSignedIn }: { onSignedIn?: () => void | 
     await onSignedIn?.();
   };
 
+  const signInWithPassword = async () => {
+    if (busy) return;
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail || !password) {
+      setError('Enter your email address and password.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const { error: signInError } = await supabase.auth.signInWithPassword({
+        email: normalizedEmail,
+        password,
+      });
+      if (signInError) {
+        setError('Incorrect email or password. You can also use an email sign-in link.');
+        return;
+      }
+      await onSignedIn?.();
+    } catch {
+      setError('Could not sign in. Check your connection and try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <View style={styles.card}>
       <Text style={styles.title}>Sign in with your email</Text>
 
-      {step === 'email' && (
+      {usePassword ? (
+        <>
+          <Text style={styles.hint}>
+            Sign in with the email address and password for your nexuscut.io account.
+          </Text>
+          <TextInput
+            style={styles.input}
+            placeholder="you@example.com"
+            placeholderTextColor="#71717a"
+            value={email}
+            onChangeText={setEmail}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="email-address"
+            editable={!busy}
+            onSubmitEditing={signInWithPassword}
+          />
+          <TextInput
+            style={styles.input}
+            placeholder="Password"
+            placeholderTextColor="#71717a"
+            value={password}
+            onChangeText={setPassword}
+            secureTextEntry
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!busy}
+            onSubmitEditing={signInWithPassword}
+          />
+          <TouchableOpacity style={styles.button} onPress={signInWithPassword} disabled={busy} activeOpacity={0.85}>
+            {busy ? (
+              <ActivityIndicator color="#022c22" />
+            ) : (
+              <Text style={styles.buttonText}>Sign in</Text>
+            )}
+          </TouchableOpacity>
+          <View style={styles.linkRow}>
+            <TouchableOpacity onPress={() => { setUsePassword(false); setError(null); }}>
+              <Text style={styles.link}>Email me a sign-in link instead</Text>
+            </TouchableOpacity>
+          </View>
+        </>
+      ) : step === 'email' && (
         <>
           <Text style={styles.hint}>
             Use the address you use on nexuscut.io. We email you a sign-in link — tapping it opens this app
@@ -140,6 +211,11 @@ export default function EmailSignIn({ onSignedIn }: { onSignedIn?: () => void | 
               <Text style={styles.buttonText}>Email me a sign-in link</Text>
             )}
           </TouchableOpacity>
+          <View style={styles.linkRow}>
+            <TouchableOpacity onPress={() => { setUsePassword(true); setError(null); }}>
+              <Text style={styles.link}>Use password instead</Text>
+            </TouchableOpacity>
+          </View>
         </>
       )}
 

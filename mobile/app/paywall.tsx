@@ -9,33 +9,37 @@ import {
   ActivityIndicator,
   Linking,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
-import type { ComponentProps } from 'react';
 import {
-  getProOffering,
-  purchasePro,
-  restorePro,
+  getPlanOfferings,
+  purchasePlan,
+  restorePlan,
   manageStoreSubscription,
-  type ProOffering,
+  type PlanOffering,
+  type PlanOfferings,
 } from '../lib/revenuecat';
+import { PAID_PLANS, isPaidTier, planForTier, planNameForTier, type PaidTier } from '../lib/plans';
 import { getAccount } from '../lib/account';
 import { fetchExportAllowance, apiBase, type ExportAllowance } from '../lib/export-allowance';
 import EmailSignIn from '../components/EmailSignIn';
 
 /**
- * Sells the real plan against the customer's account.
+ * Sells the same Creator, Pro, and Agency plans as nexuscut.io against the
+ * customer's account.
  *
  * Access is granted by the webhook, not by this screen: after a purchase the
- * screen asks the server until it reports Pro, so the cap shown in the editor and
- * the entitlement can never disagree. Signing in is required before buying,
- * because a purchase with no account could not be granted to anyone and would
- * not follow the customer to the website.
+ * screen asks the server until it reports paid access, so the cap shown in the
+ * editor and the entitlement can never disagree. Signing in is required before
+ * buying, because a purchase with no account could not be granted to anyone and
+ * would not follow the customer to the website.
  */
 export default function Paywall() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ tier?: string }>();
+  const requestedTier: PaidTier = isPaidTier(params.tier) ? params.tier : 'pro';
 
   const [signedIn, setSignedIn] = useState(false);
   const [accountEmail, setAccountEmail] = useState('');
@@ -43,18 +47,24 @@ export default function Paywall() {
   const [allowance, setAllowance] = useState<ExportAllowance | null>(null);
   const [checking, setChecking] = useState(true);
 
-  const [offering, setOffering] = useState<ProOffering | null>(null);
-  const [loadingOffering, setLoadingOffering] = useState(true);
+  const [offerings, setOfferings] = useState<PlanOfferings>({});
+  const [loadingOfferings, setLoadingOfferings] = useState(true);
+  const [selectedTier, setSelectedTier] = useState<PaidTier>(requestedTier);
 
   const [busy, setBusy] = useState<'purchase' | 'restore' | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
   const isActive = allowance?.isPro === true;
+  const activePlanName = planNameForTier(allowance?.planTier);
   // The server answers from the account only when it could verify the token.
   // Without that, a purchase could not be matched to the account, so it is not
   // offered at all rather than taking money for an entitlement we cannot grant.
   const linked = allowance?.account === true;
+
+  useEffect(() => {
+    if (isPaidTier(params.tier)) setSelectedTier(params.tier);
+  }, [params.tier]);
 
   const loadAccountState = useCallback(async () => {
     const me = await getAccount();
@@ -69,15 +79,25 @@ export default function Paywall() {
     // Deferred so the first paint is not blocked reading the account.
     void Promise.resolve().then(loadAccountState);
     let active = true;
-    getProOffering().then(result => {
+    getPlanOfferings().then(result => {
       if (!active) return;
-      setOffering(result);
-      setLoadingOffering(false);
+      setOfferings(result);
+      setLoadingOfferings(false);
+      // If the requested plan is not configured in this store build, land on
+      // one that can actually be bought.
+      if (!result[requestedTier]) {
+        const firstAvailable = PAID_PLANS.find(plan => result[plan.id]);
+        if (firstAvailable) setSelectedTier(firstAvailable.id);
+      }
     });
     return () => {
       active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadAccountState]);
+
+  const selectedPlan = planForTier(selectedTier);
+  const selectedOffering: PlanOffering | undefined = offerings[selectedTier];
 
   /** Ask the server until the webhook has applied the purchase, or give up. */
   const waitForServerEntitlement = async () => {
@@ -96,25 +116,25 @@ export default function Paywall() {
   };
 
   const handlePurchase = async () => {
-    if (!offering) {
-      setMessage('Subscriptions are not available in this build. Please try again later.');
+    if (!selectedOffering) {
+      setMessage(`${selectedPlan.name} is not available in this build. Please choose another plan or try again later.`);
       return;
     }
 
     setBusy('purchase');
     setMessage(null);
-    const outcome = await purchasePro(offering.pkg);
+    const outcome = await purchasePlan(selectedOffering.pkg);
     setBusy(null);
 
     if (outcome.status === 'purchased') {
       const applied = await waitForServerEntitlement();
       if (!applied) {
         setMessage(
-          'Payment received. Pro can take a minute to reach your account — it will apply to exports automatically.'
+          `Payment received. ${planNameForTier(outcome.tier ?? selectedTier)} can take a minute to reach your account — it will apply to exports automatically.`
         );
       }
     } else if (outcome.status === 'pending') {
-      setMessage('Payment is pending with the store. Pro unlocks as soon as it settles.');
+      setMessage('Payment is pending with the store. Your plan unlocks as soon as it settles.');
     } else if (outcome.status === 'failed') {
       setMessage(outcome.message);
     }
@@ -123,12 +143,12 @@ export default function Paywall() {
   const handleRestore = async () => {
     setBusy('restore');
     setMessage(null);
-    const outcome = await restorePro();
+    const outcome = await restorePlan();
     setBusy(null);
 
     if (outcome.status === 'purchased') {
       const applied = await waitForServerEntitlement();
-      if (!applied) setMessage('Restored. Pro will appear on your account shortly.');
+      if (!applied) setMessage('Restored. Your plan will appear on your account shortly.');
     } else if (outcome.status === 'failed') {
       setMessage(outcome.message);
     }
@@ -146,31 +166,23 @@ export default function Paywall() {
     await Linking.openURL(`${apiBase() || 'https://nexuscut.io'}/account`);
   };
 
-  const features: Array<{ title: string; desc: string; icon: ComponentProps<typeof Ionicons>['name'] }> = [
-    { title: 'Unlimited exports', desc: 'Free accounts render 10 exports a month.', icon: 'infinite-outline' },
-    { title: '1080p instead of 720p', desc: 'Free renders are capped at 720p by the renderer.', icon: 'videocam-outline' },
-    { title: 'Priority rendering', desc: 'Pro jobs are queued ahead of standard ones.', icon: 'flash-outline' },
-    { title: 'Brand Kit', desc: 'Your logo and fonts applied to every export.', icon: 'color-palette-outline' },
-  ];
+  const priceLabel = selectedOffering
+    ? `${selectedOffering.priceString} ${selectedOffering.periodLabel}`.trim()
+    : `${selectedPlan.price}${selectedPlan.period}`;
 
-  const priceLabel = offering
-    ? `Unlock Pro · ${offering.priceString} ${offering.periodLabel}`.trim()
-    : Platform.OS === 'web'
-      ? 'Subscribe on nexuscut.io'
-      : 'Subscriptions unavailable';
-
-  let actionLabel = priceLabel;
+  let actionLabel = `Unlock ${selectedPlan.name} · ${priceLabel}`;
   if (isActive) actionLabel = 'Manage subscription';
   else if (confirming) actionLabel = 'Activating…';
   else if (busy === 'purchase') actionLabel = 'Processing…';
-  else if (loadingOffering) actionLabel = 'Loading price…';
+  else if (loadingOfferings) actionLabel = 'Loading price…';
+  else if (!selectedOffering) actionLabel = `${selectedPlan.name} unavailable`;
 
   // Signed out, the sign-in card is the only action; the purchase button only
   // appears once an account exists to attach the subscription to.
   const showPrimary = isActive || signedIn;
   const actionDisabled = isActive
     ? false
-    : confirming || busy !== null || loadingOffering || !offering;
+    : confirming || busy !== null || loadingOfferings || !selectedOffering;
 
   const handleAction = () => {
     if (isActive) return void handleManage();
@@ -181,27 +193,34 @@ export default function Paywall() {
     return void handlePurchase();
   };
 
+  const activeSummary =
+    allowance?.planTier === 'agency'
+      ? 'Everything in Pro plus five switchable client Brand Kits, the agency-priority queue, and commercial client-use rights.'
+      : allowance?.planTier === 'pro'
+        ? 'Everything in Creator plus Growth Mode, Nexus ScriptCut, priority rendering, and your Brand Kit.'
+        : 'Unlimited 1080p exports, all standard editor tools, and the standard export queue.';
+
   return (
     <View style={styles.container}>
       <LinearGradient colors={['#064e3b', '#022c22', '#000000']} style={StyleSheet.absoluteFill} />
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
         <View style={styles.header}>
-          <Text style={styles.badge}>PRO</Text>
-          <Text style={styles.title}>{isActive ? 'Pro is active' : 'Unlock NexusCut Pro'}</Text>
+          <Text style={styles.badge}>{isActive ? activePlanName.toUpperCase() : 'PLANS'}</Text>
+          <Text style={styles.title}>
+            {isActive ? `${activePlanName} is active` : 'Choose your NexusCut plan'}
+          </Text>
           <Text style={styles.subtitle}>
             {isActive
-              ? `Your subscription is on ${accountEmail || 'this account'}. It works here and on nexuscut.io, and you only pay once.`
-              : 'Everything the free plan leaves out, in one subscription. One account covers the app and the website.'}
+              ? `Your ${activePlanName} subscription is on ${accountEmail || 'this account'}. It works here and on nexuscut.io, and you only pay once.`
+              : 'The same plans as nexuscut.io. One account covers the app and the website — if you already subscribed on the site, sign in with the same email and your plan is here.'}
           </Text>
         </View>
 
         {isActive ? (
           <View style={styles.successCard}>
             <Ionicons name="checkmark-circle" size={40} color="#10b981" />
-            <Text style={styles.successText}>
-              Unlimited exports at up to 1080p, with priority rendering and your Brand Kit.
-            </Text>
+            <Text style={styles.successText}>{activeSummary}</Text>
             <Text style={styles.successMeta}>
               {allowance?.billingSource === 'stripe'
                 ? 'Billed on nexuscut.io'
@@ -212,17 +231,72 @@ export default function Paywall() {
           </View>
         ) : (
           <View style={styles.featuresContainer}>
-            {features.map((item, index) => (
-              <View key={index} style={styles.featureItem}>
+            <Text style={styles.sectionLabel}>SELECT A PLAN</Text>
+            <View style={styles.planList}>
+              {PAID_PLANS.map(plan => {
+                const offering = offerings[plan.id];
+                const selected = selectedTier === plan.id;
+                const price = offering
+                  ? `${offering.priceString} ${offering.periodLabel}`.trim()
+                  : `${plan.price}${plan.period}`;
+                return (
+                  <TouchableOpacity
+                    key={plan.id}
+                    style={[styles.planCard, selected && styles.planCardSelected]}
+                    activeOpacity={0.85}
+                    onPress={() => {
+                      setSelectedTier(plan.id);
+                      setMessage(null);
+                    }}
+                  >
+                    <View style={styles.planTopRow}>
+                      <View style={styles.planNameRow}>
+                        <Text style={[styles.planName, selected && styles.planNameSelected]}>{plan.name}</Text>
+                        {plan.popular && (
+                          <View style={styles.popularPill}>
+                            <Text style={styles.popularPillText}>MOST POPULAR</Text>
+                          </View>
+                        )}
+                      </View>
+                      <Ionicons
+                        name={selected ? 'radio-button-on' : 'radio-button-off'}
+                        size={22}
+                        color={selected ? '#10b981' : '#71717a'}
+                      />
+                    </View>
+                    <Text style={styles.planPrice}>
+                      {price}
+                      {offering
+                        ? ''
+                        : loadingOfferings
+                          ? ' · loading…'
+                          : ' · unavailable in this build'}
+                    </Text>
+                    <Text style={styles.planDesc}>{plan.description}</Text>
+                    {plan.trialDays ? (
+                      <Text style={styles.planTrial}>{plan.trialDays}-day free trial</Text>
+                    ) : null}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <Text style={styles.sectionLabel}>{selectedPlan.name.toUpperCase()} INCLUDES</Text>
+            {selectedPlan.features.map(feature => (
+              <View key={feature} style={styles.featureItem}>
                 <View style={styles.iconContainer}>
-                  <Ionicons name={item.icon} size={24} color="#10b981" />
+                  <Ionicons name="checkmark" size={20} color="#10b981" />
                 </View>
-                <View style={styles.featureTextContainer}>
-                  <Text style={styles.featureTitle}>{item.title}</Text>
-                  <Text style={styles.featureDesc}>{item.desc}</Text>
-                </View>
+                <Text style={styles.featureDesc}>{feature}</Text>
               </View>
             ))}
+
+            {loadingOfferings && (
+              <View style={styles.loadingRow}>
+                <ActivityIndicator color="#10b981" size="small" />
+                <Text style={styles.loadingText}>Loading store prices…</Text>
+              </View>
+            )}
 
             {!signedIn && <EmailSignIn onSignedIn={loadAccountState} />}
 
@@ -233,11 +307,11 @@ export default function Paywall() {
               </Text>
             )}
 
-            {!loadingOffering && !offering && (
+            {signedIn && !loadingOfferings && !selectedOffering && (
               <Text style={styles.unavailable}>
                 {Platform.OS === 'web'
                   ? 'Subscribe on nexuscut.io — purchases cannot be completed in the browser here.'
-                  : 'No subscription is configured for this store build yet.'}
+                  : `${selectedPlan.name} is not configured for this store build yet.`}
               </Text>
             )}
           </View>
@@ -365,7 +439,7 @@ const styles = StyleSheet.create({
   },
   header: {
     alignItems: 'center',
-    marginBottom: 40,
+    marginBottom: 32,
   },
   badge: {
     backgroundColor: '#059669',
@@ -394,39 +468,111 @@ const styles = StyleSheet.create({
     lineHeight: 24,
   },
   featuresContainer: {
-    gap: 24,
+    gap: 14,
+  },
+  sectionLabel: {
+    color: '#71717a',
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 1.2,
+    marginTop: 8,
+  },
+  planList: {
+    gap: 12,
+  },
+  planCard: {
+    backgroundColor: 'rgba(255,255,255,0.03)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    borderRadius: 16,
+    padding: 16,
+    gap: 4,
+  },
+  planCardSelected: {
+    borderColor: '#10b981',
+    backgroundColor: 'rgba(16, 185, 129, 0.09)',
+  },
+  planTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  planNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  planName: {
+    color: '#e4e4e7',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  planNameSelected: {
+    color: '#fff',
+  },
+  popularPill: {
+    backgroundColor: '#10b981',
+    borderRadius: 20,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  popularPillText: {
+    color: '#022c22',
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+  },
+  planPrice: {
+    color: '#fff',
+    fontSize: 22,
+    fontWeight: '900',
+    marginTop: 2,
+  },
+  planDesc: {
+    color: '#a1a1aa',
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  planTrial: {
+    color: '#34d399',
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 2,
   },
   featureItem: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     backgroundColor: 'rgba(255,255,255,0.03)',
-    padding: 16,
-    borderRadius: 16,
+    padding: 14,
+    borderRadius: 14,
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.05)',
   },
   iconContainer: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     backgroundColor: 'rgba(16, 185, 129, 0.1)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 16,
-  },
-  featureTextContainer: {
-    flex: 1,
-  },
-  featureTitle: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '700',
-    marginBottom: 4,
+    marginRight: 12,
   },
   featureDesc: {
-    color: '#a1a1aa',
+    color: '#e4e4e7',
     fontSize: 14,
     lineHeight: 20,
+    flex: 1,
+    paddingTop: 6,
+  },
+  loadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  loadingText: {
+    color: '#a1a1aa',
+    fontSize: 13,
   },
   unavailable: {
     color: '#a1a1aa',

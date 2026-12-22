@@ -1,10 +1,11 @@
-import { View, Text, StyleSheet, TouchableOpacity, Switch, ScrollView, Alert, Linking } from 'react-native';
-import { useRouter } from 'expo-router';
+import { View, Text, StyleSheet, TouchableOpacity, Switch, ScrollView, Alert, Linking, ActivityIndicator } from 'react-native';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { supabase } from '../lib/supabase';
-import { fetchExportAllowance, apiBase } from '../lib/export-allowance';
+import { fetchExportAllowance, apiBase, type ExportAllowance } from '../lib/export-allowance';
 import { manageStoreSubscription } from '../lib/revenuecat';
-import { useState, useEffect } from 'react';
+import { planNameForTier } from '../lib/plans';
+import { useState, useEffect, useCallback } from 'react';
 import type { ComponentProps } from 'react';
 
 type OptionRowProps = {
@@ -32,12 +33,42 @@ export default function Settings() {
   const [highQualityExport, setHighQualityExport] = useState(true);
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [allowance, setAllowance] = useState<ExportAllowance | null>(null);
+  const [billingLoading, setBillingLoading] = useState(true);
+  const [billingError, setBillingError] = useState(false);
 
   useEffect(() => {
     supabase.auth.getUser().then(({ data: { user } }) => {
       if (user) setUserEmail(user.email ?? null);
     });
   }, []);
+
+  const refreshBilling = useCallback(async () => {
+    setBillingLoading(true);
+    setBillingError(false);
+    const next = await fetchExportAllowance();
+    setAllowance(next);
+    setBillingError(next === null);
+    setBillingLoading(false);
+  }, []);
+
+  // Re-check whenever the screen gains focus, so a plan bought on the website
+  // or in the other mobile app shows up without reinstalling or signing out.
+  useFocusEffect(
+    useCallback(() => {
+      void refreshBilling();
+    }, [refreshBilling])
+  );
+
+  const planName = planNameForTier(allowance?.planTier);
+  const billedVia =
+    allowance?.isPro !== true
+      ? 'No active subscription'
+      : allowance?.billingSource === 'revenuecat'
+        ? 'Billed through the app store'
+        : allowance?.billingSource === 'stripe'
+          ? 'Billed on nexuscut.io'
+          : 'Paid plan active';
 
   const performDeleteAccount = async () => {
     if (isDeleting) return;
@@ -180,6 +211,45 @@ export default function Settings() {
         </View>
 
         <View style={styles.group}>
+          <Text style={styles.groupTitle}>Billing</Text>
+          <View style={styles.groupCard}>
+            <View style={styles.billingRow}>
+              <View style={styles.optionLeft}>
+                <Ionicons name="card" size={24} color="#a1a1aa" style={styles.optionIcon} />
+                <View>
+                  <Text style={styles.optionTitle}>Current plan</Text>
+                  <Text style={styles.billingDetail}>
+                    {billingLoading ? 'Checking your plan…' : billingError ? 'Could not check billing status' : `${planName} · ${billedVia}`}
+                  </Text>
+                </View>
+              </View>
+              {allowance?.isPro ? (
+                <View style={styles.planBadge}>
+                  <Text style={styles.planBadgeText}>{planName}</Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={styles.divider} />
+            <TouchableOpacity
+              style={styles.optionRow}
+              activeOpacity={0.7}
+              disabled={billingLoading}
+              onPress={() => void refreshBilling()}
+            >
+              <View style={styles.optionLeft}>
+                <Ionicons name="refresh" size={24} color="#a1a1aa" style={styles.optionIcon} />
+                <Text style={styles.optionTitle}>Check billing status</Text>
+              </View>
+              {billingLoading ? (
+                <ActivityIndicator color="#10b981" size="small" />
+              ) : (
+                <Ionicons name="chevron-forward" size={20} color="#a1a1aa" />
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        <View style={styles.group}>
           <Text style={styles.groupTitle}>Account</Text>
           <View style={styles.groupCard}>
             <OptionRow icon="person" title="Edit Profile" isToggle={false} />
@@ -316,6 +386,28 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 16,
     fontWeight: '500',
+  },
+  billingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 16,
+  },
+  billingDetail: {
+    color: '#a1a1aa',
+    fontSize: 13,
+    marginTop: 3,
+  },
+  planBadge: {
+    backgroundColor: 'rgba(16, 185, 129, 0.12)',
+    borderRadius: 100,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  planBadgeText: {
+    color: '#10b981',
+    fontSize: 12,
+    fontWeight: '800',
   },
   divider: {
     height: 1,

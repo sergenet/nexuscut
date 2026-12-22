@@ -2958,12 +2958,12 @@ export default function Editor() {
                 {allowance === null
                   ? 'Checking your export allowance...'
                   : allowance.isPro
-                    ? 'Pro plan \u00b7 unlimited exports \u00b7 up to 1080p'
+                    ? `${allowance.planTier === 'creator' ? 'Creator' : allowance.planTier === 'agency' ? 'Agency' : 'Pro'} plan \u00b7 unlimited exports \u00b7 up to 1080p`
                     : `${allowance.remaining} of ${allowance.limit} free exports left this month \u00b7 ${allowance.maxHeight}p max`}
               </Text>
               {allowance !== null && !allowance.isPro && (
                 <Text style={styles.allowanceHint}>
-                  1080p, priority rendering and the Brand Kit require Pro.
+                  Unlimited 1080p exports require Creator or higher. Pro and Agency add priority rendering and the Brand Kit.
                 </Text>
               )}
               {allowance !== null && !allowance.canExport && (
@@ -3033,7 +3033,7 @@ export default function Editor() {
                 style={[styles.optionBtn, exportQuality === '1080p' && styles.optionBtnActive]} 
                 disabled
               >
-                <Text style={[styles.optionText, exportQuality === '1080p' && styles.optionTextActive]}>{allowance?.isPro ? '1080p' : '720p'} (Free)</Text>
+                <Text style={[styles.optionText, exportQuality === '1080p' && styles.optionTextActive]}>{allowance?.isPro ? '1080p' : '720p'} ({allowance?.isPro ? 'Paid' : 'Free'})</Text>
               </TouchableOpacity>
               <View style={styles.optionBtn}>
                 <Text style={styles.optionText}>4K (not available)</Text>

@@ -7,19 +7,23 @@ import Purchases, {
   type PurchasesOffering,
   type PurchasesPackage,
 } from 'react-native-purchases';
+import { PAID_PLANS, PAID_TIERS, type PaidTier } from './plans';
 
 /**
  * RevenueCat is the source of truth for whether a store purchase exists; the
- * webhook is what turns that purchase into `isPro` on the account the export
- * API reads. Nothing here grants access on its own.
+ * webhook is what turns that purchase into `isPro` / `planTier` on the account
+ * the export API reads. Nothing here grants access on its own.
  *
  * The SDK identifies the buyer by their Supabase user id (see `_layout.tsx`),
  * because that is the id the export API links onto the account row. The same row
  * is what a website subscription is written to, so one subscription covers both
- * and cancelling on either platform ends Pro on both.
+ * and cancelling on either platform ends paid access on both.
+ *
+ * The app sells the same Creator, Pro, and Agency plans as nexuscut.io. Each
+ * plan is a separate store product; RevenueCat maps it to an entitlement named
+ * after the tier (`creator`, `pro`, `agency`).
  */
-/** Both entitlements grant Pro; the webhook treats 'agency' as the higher tier. */
-const PRO_ENTITLEMENTS = ['pro', 'agency'];
+const PAID_ENTITLEMENTS: PaidTier[] = PAID_TIERS;
 
 let configured = false;
 
@@ -58,8 +62,20 @@ export function initializeRevenueCat(): boolean {
 
 export const isBillingConfigured = () => configured;
 
-const hasProEntitlement = (customerInfo: CustomerInfo) =>
-  PRO_ENTITLEMENTS.some(entitlement => Boolean(customerInfo.entitlements.active[entitlement]));
+const activeEntitlements = (customerInfo: CustomerInfo) =>
+  PAID_ENTITLEMENTS.filter(tier => Boolean(customerInfo.entitlements.active[tier]));
+
+const hasPaidEntitlement = (customerInfo: CustomerInfo) =>
+  activeEntitlements(customerInfo).length > 0;
+
+/** The highest active store tier: agency > pro > creator. */
+export function activeTierFromCustomerInfo(customerInfo: CustomerInfo): PaidTier | null {
+  const active = activeEntitlements(customerInfo);
+  if (active.length === 0) return null;
+  if (active.includes('agency')) return 'agency';
+  if (active.includes('pro')) return 'pro';
+  return 'creator';
+}
 
 /**
  * Ties the purchase to the signed-in account. Called on launch and on every
@@ -94,23 +110,27 @@ export async function manageStoreSubscription(): Promise<boolean> {
 }
 
 /** Purchases made on this device, straight from the store. */
-export async function checkProStatus(): Promise<boolean> {
-  if (!configured) return false;
+export async function checkPaidStatus(): Promise<PaidTier | null> {
+  if (!configured) return null;
   try {
     const customerInfo = await Purchases.getCustomerInfo();
-    return hasProEntitlement(customerInfo);
+    return activeTierFromCustomerInfo(customerInfo);
   } catch (error) {
     console.warn('RevenueCat: getCustomerInfo failed', error);
-    return false;
+    return null;
   }
 }
 
-export type ProOffering = {
+export type PlanOffering = {
+  tier: PaidTier;
   offering: PurchasesOffering;
   pkg: PurchasesPackage;
   priceString: string;
   periodLabel: string;
+  productId: string;
 };
+
+export type PlanOfferings = Partial<Record<PaidTier, PlanOffering>>;
 
 /** ISO-8601 period ("P1M", "P1Y") to something a shopper reads. */
 function periodLabel(period: string | null): string {
@@ -122,45 +142,121 @@ function periodLabel(period: string | null): string {
   return '';
 }
 
-/** The package to sell: the offering's monthly plan, else annual, else first. */
-export async function getProOffering(): Promise<ProOffering | null> {
-  if (!configured) return null;
+const tierForPackage = (pkg: PurchasesPackage, offering: PurchasesOffering): PaidTier | null => {
+  const productId = pkg.product.identifier.toLowerCase();
+  const packageId = pkg.identifier.toLowerCase();
+  const offeringId = offering.identifier.toLowerCase();
+
+  for (const plan of PAID_PLANS) {
+    if (productId === plan.storeProductId.toLowerCase()) return plan.id;
+  }
+  for (const tier of PAID_TIERS) {
+    if (offeringId === tier || productId.includes(`.${tier}.`) || packageId.includes(tier)) {
+      return tier;
+    }
+  }
+  return null;
+};
+
+const preferredPackage = (offering: PurchasesOffering): PurchasesPackage | null =>
+  offering.monthly ?? offering.annual ?? offering.availablePackages[0] ?? null;
+
+/**
+ * The offering for each website plan, from whatever the RevenueCat dashboard
+ * configures:
+ *
+ *  - a separate offering per tier (identifier `creator`, `pro`, `agency`), or
+ *  - packages in one offering whose product id / package id names the tier.
+ *
+ * The old single-Pro current offering still resolves to Pro. A tier with no
+ * configured package is simply left out, so the paywall hides it rather than
+ * charging for the wrong plan.
+ */
+export async function getPlanOfferings(): Promise<PlanOfferings> {
+  const result: PlanOfferings = {};
+  if (!configured) return result;
+
   try {
     const offerings = await Purchases.getOfferings();
-    const offering = offerings.current;
-    if (!offering) return null;
-    const pkg = offering.monthly ?? offering.annual ?? offering.availablePackages[0];
-    if (!pkg) return null;
-    return {
-      offering,
-      pkg,
-      priceString: pkg.product.priceString,
-      periodLabel: periodLabel(pkg.product.subscriptionPeriod),
-    };
+    const allOfferings = Object.values(offerings.all ?? {}) as PurchasesOffering[];
+    if (offerings.current && !allOfferings.some(o => o.identifier === offerings.current?.identifier)) {
+      allOfferings.push(offerings.current);
+    }
+
+    // 1. A dedicated offering named after the tier.
+    for (const tier of PAID_TIERS) {
+      const matching = allOfferings.find(offering => offering.identifier.toLowerCase() === tier);
+      const pkg = matching ? preferredPackage(matching) : null;
+      if (matching && pkg) {
+        result[tier] = {
+          tier,
+          offering: matching,
+          pkg,
+          priceString: pkg.product.priceString,
+          periodLabel: periodLabel(pkg.product.subscriptionPeriod),
+          productId: pkg.product.identifier,
+        };
+      }
+    }
+
+    // 2. One offering with three packages, matched by product or package id.
+    for (const offering of allOfferings) {
+      for (const pkg of offering.availablePackages) {
+        const tier = tierForPackage(pkg, offering);
+        if (!tier || result[tier]) continue;
+        result[tier] = {
+          tier,
+          offering,
+          pkg,
+          priceString: pkg.product.priceString,
+          periodLabel: periodLabel(pkg.product.subscriptionPeriod),
+          productId: pkg.product.identifier,
+        };
+      }
+    }
+
+    // 3. Legacy layout: current monthly package is the original Pro plan.
+    if (!result.pro && offerings.current) {
+      const pkg = preferredPackage(offerings.current);
+      if (pkg) {
+        result.pro = {
+          tier: 'pro',
+          offering: offerings.current,
+          pkg,
+          priceString: pkg.product.priceString,
+          periodLabel: periodLabel(pkg.product.subscriptionPeriod),
+          productId: pkg.product.identifier,
+        };
+      }
+    }
   } catch (error) {
     console.warn('RevenueCat: getOfferings failed', error);
-    return null;
   }
+
+  return result;
 }
 
 export type PurchaseOutcome =
-  | { status: 'purchased' }
+  | { status: 'purchased'; tier: PaidTier | null }
   | { status: 'cancelled' }
   | { status: 'pending' }
   | { status: 'failed'; message: string };
 
 /**
- * Buy the plan. "pending" means the store accepted the order but has not
- * settled it (e.g. cash payment on Google Play), so Pro is not granted yet.
+ * Buy the selected plan. "pending" means the store accepted the order but has
+ * not settled it (e.g. cash payment on Google Play), so paid access is not
+ * granted yet.
  */
-export async function purchasePro(pkg: PurchasesPackage): Promise<PurchaseOutcome> {
+export async function purchasePlan(pkg: PurchasesPackage): Promise<PurchaseOutcome> {
   if (!configured) {
     return { status: 'failed', message: 'Subscriptions are not available in this build.' };
   }
 
   try {
     const { customerInfo } = await Purchases.purchasePackage(pkg);
-    return hasProEntitlement(customerInfo) ? { status: 'purchased' } : { status: 'pending' };
+    return hasPaidEntitlement(customerInfo)
+      ? { status: 'purchased', tier: activeTierFromCustomerInfo(customerInfo) }
+      : { status: 'pending' };
   } catch (error) {
     if (isPurchasesError(error)) {
       if (error.code === PURCHASES_ERROR_CODE.PURCHASE_CANCELLED_ERROR) return { status: 'cancelled' };
@@ -175,14 +271,14 @@ export async function purchasePro(pkg: PurchasesPackage): Promise<PurchaseOutcom
 }
 
 /** Restore Purchases, for a reinstall or a new device with the same store account. */
-export async function restorePro(): Promise<PurchaseOutcome> {
+export async function restorePlan(): Promise<PurchaseOutcome> {
   if (!configured) {
     return { status: 'failed', message: 'Subscriptions are not available in this build.' };
   }
   try {
     const customerInfo = await Purchases.restorePurchases();
-    return hasProEntitlement(customerInfo)
-      ? { status: 'purchased' }
+    return hasPaidEntitlement(customerInfo)
+      ? { status: 'purchased', tier: activeTierFromCustomerInfo(customerInfo) }
       : { status: 'failed', message: 'No active subscription was found for your store account.' };
   } catch (error) {
     if (isPurchasesError(error)) return { status: 'failed', message: error.message };
