@@ -23,7 +23,7 @@ function loadRoute(relativePath, imports, env, errors) {
       if (!Object.hasOwn(imports, name)) throw Error(`Unapproved lab dependency: ${name}`);
       return imports[name];
     }, URL, Request, Response, Buffer, process: { env },
-    console: { error() { errors.push('Route reported an error (details suppressed)'); } },
+    console: { log() {}, error() { errors.push('Route reported an error (details suppressed)'); } },
   }, { filename: relativePath });
   return exports;
 }
@@ -70,9 +70,16 @@ async function createLab(options = {}) {
     clerkId: `billing-lab-${crypto.randomUUID()}`,
     email: `billing-lab-${crypto.randomUUID()}@example.invalid`,
   }});
+  const entitlementSource = fs.readFileSync(path.join(root, 'src/lib/proEntitlement.ts'), 'utf8');
+  const entitlementOutput = ts.transpileModule(entitlementSource, { compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true,
+  }}).outputText;
+  const entitlement = {};
+  vm.runInNewContext(entitlementOutput, { exports: entitlement, module: { exports: entitlement },
+    require, URL, Request, Response, Buffer }, { filename: 'src/lib/proEntitlement.ts' });
   const imports = {
     'next/server': { NextResponse: { json: (body, init) => Response.json(body, init), redirect: url => Response.redirect(url, 303) } },
-    stripe: LabStripe, '@/lib/prisma': prisma,
+    stripe: LabStripe, '@/lib/prisma': prisma, '@/lib/proEntitlement': entitlement,
     '@/lib/metaConversions': { sendMetaConversion: async input => { sent.push(input); return { configured: false }; } },
   };
   const webhook = loadRoute('src/app/api/stripe/webhook/route.ts', imports, env, errors);
