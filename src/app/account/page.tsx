@@ -14,10 +14,11 @@ export const metadata = {
   robots: { index: false, follow: false },
 };
 
-export default async function AccountPage({ searchParams }: { searchParams: Promise<{ setPassword?: string; returnTo?: string }> }) {
+export default async function AccountPage({ searchParams }: { searchParams: Promise<{ setPassword?: string; returnTo?: string; billing?: string }> }) {
   const user = await getVerifiedUser();
   const params = await searchParams;
   const requestedPasswordSetup = params.setPassword === '1';
+  const appStoreBilling = params.billing === 'app-store';
   const returnTo = params.returnTo?.startsWith('/') && !params.returnTo.startsWith('//') ? params.returnTo : '/account';
   if (user && returnTo.startsWith('/api/stripe/checkout?')) redirect(returnTo);
 
@@ -40,6 +41,11 @@ export default async function AccountPage({ searchParams }: { searchParams: Prom
               <p className="mt-2 break-all text-lg font-semibold">{user.email}</p>
             </div>
             <div className="p-7">
+              {appStoreBilling && (
+                <p className="mb-5 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">
+                  This plan is billed through the app store, so it cannot be purchased or changed here. Manage or cancel it in the NexusCut app on your iPhone or Android device.
+                </p>
+              )}
               <p className="text-sm font-bold uppercase tracking-wider text-neutral-500">Current membership</p>
               <div className="mt-3 flex flex-wrap items-center gap-3">
                 <span className="rounded-full border border-indigo-400/30 bg-indigo-500/15 px-4 py-2 text-xl font-black capitalize text-indigo-200">{user.isPro ? user.planTier : 'Free'}</span>

@@ -85,7 +85,12 @@ export async function GET(req: Request) {
     const stripe = getStripe();
     // Never create a second subscription for an existing paid member. Stripe's
     // customer portal is the safe place to change or cancel their plan.
-    if (user.isPro && user.stripeCustomerId) {
+    if (user.isPro) {
+      if (!user.stripeCustomerId) {
+        // A plan bought in the iOS/Android app is billed by the store and has
+        // no Stripe customer. Sending them to Checkout would charge them twice.
+        return NextResponse.redirect(`${process.env.NEXT_PUBLIC_APP_URL || 'https://nexuscut.io'}/account?billing=app-store`);
+      }
       const portal = await stripe.billingPortal.sessions.create({
         customer: user.stripeCustomerId,
         return_url: `${process.env.NEXT_PUBLIC_APP_URL || 'https://nexuscut.io'}/pricing`,
@@ -145,7 +150,13 @@ export async function POST(req: Request) {
     }
 
     const stripe = getStripe();
-    if (user.isPro && user.stripeCustomerId) {
+    if (user.isPro) {
+      if (!user.stripeCustomerId) {
+        return NextResponse.json(
+          { error: 'Your plan is billed through the app store. Manage or cancel it in the NexusCut app.' },
+          { status: 409 }
+        );
+      }
       const portal = await stripe.billingPortal.sessions.create({
         customer: user.stripeCustomerId,
         return_url: `${process.env.NEXT_PUBLIC_APP_URL || 'https://nexuscut.io'}/pricing`,

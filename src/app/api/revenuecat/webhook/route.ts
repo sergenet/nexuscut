@@ -41,7 +41,7 @@ type RevenueCatEvent = {
   store?: string | null;
 };
 
-type Tier = 'pro' | 'agency';
+type Tier = 'creator' | 'pro' | 'agency';
 
 type EntitlementRow = { id: string; billingSource: string | null; proExpiresAt: Date | null };
 
@@ -67,14 +67,34 @@ const GRANT_EVENTS = new Set([
  */
 const REVOKE_EVENTS = new Set(['EXPIRATION', 'REFUND', 'SUBSCRIPTION_PAUSED']);
 
+const PAID_ENTITLEMENTS = ['creator', 'pro', 'agency'] as const;
+
+/**
+ * Which website plan a store event grants.
+ *
+ * RevenueCat entitlements carry the tier directly. Older products created
+ * before Creator/Agency existed sent only the product id, so fall back to it
+ * and treat anything unrecognised as Pro, the original store plan.
+ */
 function tierFromEvent(event: RevenueCatEvent): Tier {
   const entitlements = event.entitlement_ids ?? [];
-  return entitlements.includes('agency') ? 'agency' : 'pro';
+  if (entitlements.includes('agency')) return 'agency';
+  if (entitlements.includes('pro')) return 'pro';
+  if (entitlements.includes('creator')) return 'creator';
+
+  const productId = (event.product_id ?? '').toLowerCase();
+  if (productId.includes('agency')) return 'agency';
+  if (productId.includes('creator')) return 'creator';
+  return 'pro';
 }
 
 function hasEntitlement(event: RevenueCatEvent): boolean {
   const entitlements = event.entitlement_ids ?? [];
-  return entitlements.includes('pro') || entitlements.includes('agency');
+  if (PAID_ENTITLEMENTS.some(tier => entitlements.includes(tier))) return true;
+
+  // Product-based fallback for purchases whose entitlement ids are omitted.
+  const productId = (event.product_id ?? '').toLowerCase();
+  return productId.includes('.creator.') || productId.includes('.pro.') || productId.includes('.agency.');
 }
 
 function expiresAtFromEvent(event: RevenueCatEvent): Date | null {
