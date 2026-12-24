@@ -26,6 +26,11 @@
  * alert on the machine at once. The daily live-version check on GitHub reads
  * that endpoint and fails on a stale heartbeat.
  *
+ * It also reads the public /api/status report, which probes the live Stripe
+ * secret key. A rejected or expired key breaks checkout without writing a line
+ * to the error log, so the same failure the daily check flags is raised here in
+ * the alert email too.
+ *
  * Delivery is capped at one note every six hours. Anything found while the cap
  * is in force is held and included in the next note, so nothing is lost and a
  * failing endpoint cannot mail the owner fifty times.
@@ -81,7 +86,7 @@ const SMTP_PORT = parseInt(process.env.SMTP_PORT || '465', 10);
 const SMTP_USER = process.env.SMTP_USER;
 const SMTP_PASS = process.env.SMTP_PASS;
 const TZ_SERVERNAME = process.env.SMTP_TLS_SERVERNAME;
-const RECIPIENT = flag('--to', process.env.WEEKLY_REPORT_TO || process.env.ADMIN_EMAIL || SMTP_USER);
+const RECIPIENT = flag('--to', process.env.ALERT_EMAIL || process.env.WEEKLY_REPORT_TO || process.env.ADMIN_EMAIL || SMTP_USER);
 
 // At most one note per six hours; the rest waits in `pending`.
 const MIN_GAP_MS = 6 * 60 * 60 * 1000;
@@ -111,6 +116,14 @@ const HEARTBEAT_TIMEOUT_MS = 10 * 1000;
 // Every backup finding starts with this, which is how a recovered one is cleared
 // from `pending` instead of being repeated in the next note.
 const BACKUP_PREFIX = 'Backup:';
+// The public status check probes Stripe on demand. Its result is fetched each
+// run instead of being carried in `pending`, so a fixed key clears the alert.
+const STRIPE_PREFIX = 'Stripe:';
+const LIVE_STATUS_URL = flag(
+  '--live-status-url',
+  process.env.NC_LIVE_STATUS_URL || 'https://nexuscut.io/api/status'
+);
+const LIVE_STATUS_TIMEOUT_MS = 10 * 1000;
 const BACKUP_SUCCESS = /\[DBBackup\] (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) uploaded /;
 // A crontab entry is the one dependency that fails with no trace at all: if the
 // line is gone, nothing runs, so nothing complains. The schedule is part of the
@@ -375,6 +388,66 @@ function backupCheck() {
   };
 }
 
+// Ask the public status endpoint whether the live Stripe key is accepted. It
+// already performs the probe (with a short cache), so the watcher and the daily
+// GitHub check agree on the answer. Anything unreachable is logged and ignored:
+// this must not turn a network blip into a fake Stripe alarm.
+function fetchLiveStatus() {
+  let target;
+  try {
+    target = new URL(LIVE_STATUS_URL);
+  } catch {
+    log(`live status skipped: ${LIVE_STATUS_URL} is not a valid URL`);
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    const client = target.protocol === 'http:' ? http : https;
+    const req = client.get(
+      target,
+      { timeout: LIVE_STATUS_TIMEOUT_MS, headers: { Accept: 'application/json' } },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          if (body.length < 64 * 1024) body += chunk;
+        });
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            log(`live status returned HTTP ${res.statusCode}`);
+            resolve(null);
+            return;
+          }
+          try {
+            resolve(JSON.parse(body));
+          } catch {
+            log('live status was not valid JSON');
+            resolve(null);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error(`no response in ${LIVE_STATUS_TIMEOUT_MS}ms`)));
+    req.on('error', (err) => {
+      log(`live status check failed: ${err.message}`);
+      resolve(null);
+    });
+  });
+}
+
+function stripeStatusProblems(report) {
+  const stripe = report && typeof report === 'object' ? report.stripe : null;
+  if (!stripe || typeof stripe !== 'object' || stripe.ok !== false) return [];
+  if (stripe.configured === false) {
+    return [`${STRIPE_PREFIX} STRIPE_SECRET_KEY is not set, so checkout cannot start.`];
+  }
+  const errorType = typeof stripe.errorType === 'string' ? stripe.errorType : 'stripe_error';
+  const status = typeof stripe.statusCode === 'number' ? `, HTTP ${stripe.statusCode}` : '';
+  return [
+    `${STRIPE_PREFIX} Stripe rejected the live secret key (${errorType}${status}). Checkout cannot start until STRIPE_SECRET_KEY is updated on the server.`,
+  ];
+}
+
 // The half-hourly run is also the heartbeat, and it is the only one: if the
 // crontab is wiped or cron dies, every alert on this machine goes quiet at the
 // same moment, including the ones that would have shouted. A quiet box and a
@@ -473,9 +546,12 @@ async function main() {
   const { lines, size } = readNewLines(state);
   const found = extractProblems(lines);
 
-  // Backup warnings are recomputed on every run instead of being carried in
-  // `pending`, so a note can never keep claiming a failure that has recovered.
-  const pending = state.pending.filter((message) => !message.startsWith(BACKUP_PREFIX));
+  // Backup and Stripe warnings are recomputed on every run instead of being
+  // carried in `pending`, so a note can never keep claiming a failure that has
+  // recovered.
+  const pending = state.pending.filter(
+    (message) => !message.startsWith(BACKUP_PREFIX) && !message.startsWith(STRIPE_PREFIX)
+  );
   for (const message of found) {
     if (!pending.includes(message)) pending.push(message);
   }
@@ -483,7 +559,8 @@ async function main() {
   const cron = cronCheck();
   const backup = backupCheck();
   const backupFindings = [...cron.problems, ...backup.problems];
-  pending.push(...backupFindings);
+  const stripeFindings = stripeStatusProblems(await fetchLiveStatus());
+  pending.push(...backupFindings, ...stripeFindings);
 
   // Written before anything is sent: the heartbeat matters most on the runs
   // where sending fails.
@@ -501,7 +578,8 @@ async function main() {
 
   log(
     `new lines=${lines.length} real errors found=${found.length} ` +
-      `backup=${backupFindings.length ? backupFindings.length + ' problem(s)' : 'ok'} pending=${pending.length}`
+      `backup=${backupFindings.length ? backupFindings.length + ' problem(s)' : 'ok'} ` +
+      `stripe=${stripeFindings.length ? stripeFindings.length + ' problem(s)' : 'ok'} pending=${pending.length}`
   );
 
   if (!DRY_RUN) {
