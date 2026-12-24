@@ -580,7 +580,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (!brandFontFamily) {
       let fontUrl = 'https://raw.githubusercontent.com/googlefonts/roboto-2/main/src/hinted/Roboto-Black.ttf';
       if (captionFont === 'Montserrat-Bold') fontUrl = 'https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-Bold.ttf';
-      if (captionFont === 'BebasNeue-Regular') fontUrl = 'https://raw.githubusercontent.com/googlefonts/bebasneue/main/fonts/ttf/BebasNeue-Regular.ttf';
+      if (captionFont === 'BebasNeue-Regular') fontUrl = 'https://github.com/google/fonts/raw/main/ofl/bebasneue/BebasNeue-Regular.ttf';
       if (captionFont === 'Oswald-Bold') fontUrl = 'https://raw.githubusercontent.com/googlefonts/oswald/main/fonts/ttf/Oswald-Bold.ttf';
       
       try {

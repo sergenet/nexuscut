@@ -59,7 +59,7 @@ const argv = process.argv.slice(2);
 const DRY_RUN = argv.includes('--dry-run');
 const toFlag = argv.indexOf('--to');
 const RECIPIENT =
-  (toFlag !== -1 && argv[toFlag + 1]) || process.env.WEEKLY_REPORT_TO || process.env.ADMIN_EMAIL || SMTP_USER;
+  (toFlag !== -1 && argv[toFlag + 1]) || process.env.WEEKLY_REPORT_TO || SMTP_USER;
 
 // 2. What the site is checked for. The two API entries are the services the app
 //    needs at the moment someone uses it, so they are the ones worth naming.
