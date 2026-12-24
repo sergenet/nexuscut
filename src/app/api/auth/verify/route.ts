@@ -48,10 +48,12 @@ export async function GET(req: Request) {
       data: { clerkId: hashSessionId(verifiedSessionId) }
     });
 
-    // 4. Clean up token
-    await prisma.magicLink.delete({
-      where: { id: magicLink.id }
-    });
+    // 4. Leave the token in place until it expires.
+    // Email security scanners and link previews fetch the link before the
+    // customer opens it. Deleting on the first GET spent the link on that
+    // prefetch, so the real click landed on invalid_token and could not sign
+    // in. The token is still bound to one address, still expires after 24
+    // hours, and every successful visit issues a fresh session.
 
     // 5. Redirect to downloads with the verified account session.
     const response = NextResponse.redirect(`${process.env.NEXT_PUBLIC_APP_URL || 'https://nexuscut.io'}${returnTo}`);
