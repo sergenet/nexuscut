@@ -23,7 +23,7 @@ export async function POST(req: Request) {
     const user = await getVerifiedUser();
     if (!user) return NextResponse.json({ error: 'Sign in required' }, { status: 401 });
 
-    if (!['pro', 'agency'].includes(user.planTier)) {
+    if (!user.isPro || !['pro', 'agency'].includes(user.planTier)) {
       return NextResponse.json({ error: 'NexusCut Pro is required for the Brand Kit.' }, { status: 403 });
     }
 

@@ -3,17 +3,18 @@ import prisma from '@/lib/prisma';
 import { getVerifiedUser } from '@/lib/auth';
 
 const validUrl = (value: unknown) => !value || (() => { try { return new URL(String(value)).protocol === 'https:'; } catch { return false; } })();
-const allowed = (tier: string) => tier === 'agency';
+const allowed = (user: { isPro: boolean; planTier: string }) =>
+  user.isPro && user.planTier === 'agency';
 
 export async function GET() {
   const user = await getVerifiedUser();
-  if (!user || !allowed(user.planTier)) return NextResponse.json({ error: 'Agency membership required.' }, { status: 403 });
+  if (!user || !allowed(user)) return NextResponse.json({ error: 'Agency membership required.' }, { status: 403 });
   return NextResponse.json({ profiles: await prisma.agencyBrandProfile.findMany({ where: { userId: user.id }, orderBy: { createdAt: 'asc' } }) });
 }
 
 export async function POST(request: Request) {
   const user = await getVerifiedUser();
-  if (!user || !allowed(user.planTier)) return NextResponse.json({ error: 'Agency membership required.' }, { status: 403 });
+  if (!user || !allowed(user)) return NextResponse.json({ error: 'Agency membership required.' }, { status: 403 });
   const body = await request.json().catch(() => null) as { action?: string; id?: string; name?: string; primaryColor?: string; secondaryColor?: string; fontUrl?: string; logoUrl?: string } | null;
   if (!body) return NextResponse.json({ error: 'Invalid request.' }, { status: 400 });
   if (body.action === 'delete' && body.id) {

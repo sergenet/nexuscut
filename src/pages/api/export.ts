@@ -10,6 +10,7 @@ import prisma from '@/lib/prisma';
 import { enqueueExport, EXPORT_QUEUE_CAPACITY } from '@/lib/exportQueue';
 import { createHash, randomUUID } from 'crypto';
 import { resolveAccountUser } from '@/lib/accountAuth';
+import { extractFontFamilyName } from '@/lib/fontFamily';
 
 const execFileAsync = util.promisify(execFile);
 
@@ -414,7 +415,6 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const hasPriorityExport = user.isPro && ['pro', 'agency'].includes(user.planTier);
     const exportPriority = user.isPro ? (user.planTier === 'agency' ? 2 : user.planTier === 'pro' ? 1 : 0) : 0;
     const brandKit = hasPriorityExport ? await prisma.brandKit.findUnique({ where: { userId: user.id } }) : null;
-    if (brandKit?.fontUrl) captionFont = 'NexusBrand';
 
     if (isFree) {
       if (user.exportCount >= 10) {
@@ -526,7 +526,20 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       fs.writeFileSync(destination, bytes);
     };
     let brandLogoPath: string | null = null;
-    if (brandKit?.fontUrl) await fetchBrandAsset(brandKit.fontUrl, fontPath, 10 * 1024 * 1024);
+    let brandFontFamily: string | null = null;
+    if (brandKit?.fontUrl) {
+      try {
+        const fontBytes = await fetchPublicBytes(brandKit.fontUrl, 10 * 1024 * 1024);
+        const family = extractFontFamilyName(fontBytes)?.replace(/[^\w .-]/g, '').slice(0, 64);
+        if (!family) throw new Error('Unsupported or unreadable brand font file.');
+        fs.writeFileSync(fontPath, fontBytes);
+        brandFontFamily = family;
+      } catch (brandFontError) {
+        // A broken or unsupported font URL must not block the whole export;
+        // fall back to the caption font already chosen in the editor.
+        console.warn('Brand font could not be applied; using preset caption font.', brandFontError);
+      }
+    }
     if (applyBrandLogo && brandKit?.logoUrl) {
       brandLogoPath = path.join(tempDir, `brand_logo_${id}.png`);
       await fetchBrandAsset(brandKit.logoUrl, brandLogoPath, 8 * 1024 * 1024);
@@ -561,20 +574,24 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       fs.writeFileSync(ttsPath, ttsBuffer);
     }
 
-    // Download Font
-    let fontUrl = 'https://raw.githubusercontent.com/googlefonts/roboto-2/main/src/hinted/Roboto-Black.ttf';
-    if (captionFont === 'Montserrat-Bold') fontUrl = 'https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-Bold.ttf';
-    if (captionFont === 'BebasNeue-Regular') fontUrl = 'https://raw.githubusercontent.com/googlefonts/bebasneue/main/fonts/ttf/BebasNeue-Regular.ttf';
-    if (captionFont === 'Oswald-Bold') fontUrl = 'https://raw.githubusercontent.com/googlefonts/oswald/main/fonts/ttf/Oswald-Bold.ttf';
-    
-    try {
-      const fontRes = await fetch(fontUrl);
-      if (fontRes.ok) {
-        const fontBuffer = Buffer.from(await fontRes.arrayBuffer());
-        fs.writeFileSync(fontPath, fontBuffer);
+    // Download the preset font when no usable brand font was loaded above.
+    // Writing the preset over the brand font would silently discard the
+    // customer's typography in the finished export.
+    if (!brandFontFamily) {
+      let fontUrl = 'https://raw.githubusercontent.com/googlefonts/roboto-2/main/src/hinted/Roboto-Black.ttf';
+      if (captionFont === 'Montserrat-Bold') fontUrl = 'https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-Bold.ttf';
+      if (captionFont === 'BebasNeue-Regular') fontUrl = 'https://raw.githubusercontent.com/googlefonts/bebasneue/main/fonts/ttf/BebasNeue-Regular.ttf';
+      if (captionFont === 'Oswald-Bold') fontUrl = 'https://raw.githubusercontent.com/googlefonts/oswald/main/fonts/ttf/Oswald-Bold.ttf';
+      
+      try {
+        const fontRes = await fetch(fontUrl);
+        if (fontRes.ok) {
+          const fontBuffer = Buffer.from(await fontRes.arrayBuffer());
+          fs.writeFileSync(fontPath, fontBuffer);
+        }
+      } catch (e) {
+        console.warn("Failed to download font", e);
       }
-    } catch (e) {
-      console.warn("Failed to download font", e);
     }
 
     // Download B-Roll videos
@@ -1015,17 +1032,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         // Map font filename to actual internal ASS FontName to prevent libass fallback.
         // Latin fonts (Roboto, Montserrat, Oswald, Bebas Neue) lack CJK glyphs and
         // render tofu boxes; switch automatically to system Noto Sans CJK for CJK text.
-        const uiFontFamily = (!c.isTitle && brandKit?.fontUrl) ? 'NexusBrand' : (c.fontFamily || captionFont || 'Inter-Black');
+        const useBrandFont = Boolean(!c.isTitle && brandFontFamily);
+        const uiFontFamily = useBrandFont ? brandFontFamily! : (c.fontFamily || captionFont || 'Inter-Black');
         let assFontName = uiFontFamily;
         if (hasJapaneseKana) assFontName = 'Noto Sans CJK JP';
         else if (hasKoreanHangul) assFontName = 'Noto Sans CJK KR';
         else if (hasCjkIdeograph) assFontName = 'Noto Sans CJK SC';
-        else if (uiFontFamily.includes('Roboto')) assFontName = 'Roboto';
-        else if (uiFontFamily.includes('Montserrat')) assFontName = 'Montserrat';
-        else if (uiFontFamily.includes('Bebas')) assFontName = 'Bebas Neue';
-        else if (uiFontFamily.includes('Oswald')) assFontName = 'Oswald';
-        else if (uiFontFamily.includes('Playfair')) assFontName = 'Playfair Display';
-        else if (uiFontFamily.includes('Inter')) assFontName = 'Inter';
+        else if (!useBrandFont && uiFontFamily.includes('Roboto')) assFontName = 'Roboto';
+        else if (!useBrandFont && uiFontFamily.includes('Montserrat')) assFontName = 'Montserrat';
+        else if (!useBrandFont && uiFontFamily.includes('Bebas')) assFontName = 'Bebas Neue';
+        else if (!useBrandFont && uiFontFamily.includes('Oswald')) assFontName = 'Oswald';
+        else if (!useBrandFont && uiFontFamily.includes('Playfair')) assFontName = 'Playfair Display';
+        else if (!useBrandFont && uiFontFamily.includes('Inter')) assFontName = 'Inter';
         // Font names land inside the ASS file: keep them to safe characters.
         assFontName = assFontName.replace(/[^\w .-]/g, '').slice(0, 64) || 'Inter';
 
