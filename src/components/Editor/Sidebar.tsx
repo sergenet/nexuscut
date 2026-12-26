@@ -724,7 +724,7 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
     setIsProcessing(true);
     setProgressText('Preparing audio for captions…');
     trackEvent('captions_started', {
-      source: effectiveSource,
+      audio_source: effectiveSource,
       source_count: captionSources.length
     });
 
@@ -921,7 +921,7 @@ export default function Sidebar({ onMobileActionComplete }: SidebarProps) {
       }
     } catch (err: unknown) {
       console.error(err);
-      trackEvent('captions_failed', { source: effectiveSource });
+      trackEvent('captions_failed', { audio_source: effectiveSource });
       toast(`Error generating captions: ${getErrorMessage(err)}`);
     } finally {
       setIsProcessing(false);
