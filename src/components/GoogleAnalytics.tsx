@@ -13,6 +13,7 @@ declare global {
     dataLayer?: unknown[];
     gtag?: GoogleTag;
     nexuscutGoogleInitialized?: boolean;
+    [key: `ga-disable-${string}`]: boolean | undefined;
   }
 }
 
@@ -25,25 +26,21 @@ export default function GoogleAnalytics() {
     window.gtag = window.gtag || createGoogleTag(command => window.dataLayer?.push(command));
 
     // 2. Establish Google Consent Mode v2 defaults
+    // Count all visitors (organic, direct, referral, social, paid) by default
+    // unless explicitly declined; ad storage remains gated until Accept.
     const currentConsent = readConsent();
-    if (currentConsent === 'granted') {
-      window.gtag('consent', 'default', {
-        analytics_storage: 'granted',
-        ad_storage: 'granted',
-        ad_user_data: 'granted',
-        ad_personalization: 'granted',
-      });
-    } else {
-      window.gtag('consent', 'default', {
-        analytics_storage: 'denied',
-        ad_storage: 'denied',
-        ad_user_data: 'denied',
-        ad_personalization: 'denied',
-        wait_for_update: 500,
-      });
-    }
+    const denied = currentConsent === 'denied';
+    const adGranted = currentConsent === 'granted';
+    window[`ga-disable-${measurementId}`] = denied;
+    window.gtag('consent', 'default', {
+      analytics_storage: denied ? 'denied' : 'granted',
+      ad_storage: adGranted ? 'granted' : 'denied',
+      ad_user_data: adGranted ? 'granted' : 'denied',
+      ad_personalization: adGranted ? 'granted' : 'denied',
+      wait_for_update: 500,
+    });
 
-    // 3. Load gtag.js unconditionally for cookieless measurement & traffic modeling
+    // 3. Load gtag.js unconditionally
     if (!window.nexuscutGoogleInitialized) {
       window.gtag('js', new Date());
       window.gtag('config', measurementId, {
@@ -78,6 +75,7 @@ export default function GoogleAnalytics() {
     // 5. Update consent dynamically when granted or denied
     const handleConsentUpdate = () => {
       const updated = readConsent();
+      window[`ga-disable-${measurementId}`] = updated === 'denied';
       if (updated === 'granted') {
         window.gtag?.('consent', 'update', {
           analytics_storage: 'granted',

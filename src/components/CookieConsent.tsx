@@ -101,10 +101,11 @@ export default function CookieConsent() {
           Cookies and analytics
         </h2>
         <p id="cookie-consent-body" className="mt-2 text-sm leading-6 text-neutral-300">
-          NexusCut uses analytics — Google Analytics and a Meta advertising pixel — and shows ads
-          through Google AdSense. None of them loads until you accept. Declining leaves the editor
-          fully working; only the measurement and the ads are switched off. In Europe, the UK and
-          Switzerland, Google&apos;s own consent message asks about advertising instead. See the{' '}
+          NexusCut uses privacy-conscious Google Analytics by default (which you can turn off by
+          clicking Decline) and optional advertising tools — a Meta pixel and Google AdSense —
+          which only load if you accept. Declining leaves the editor fully working; only measurement
+          and ads are switched off. In Europe, the UK and Switzerland, Google&apos;s own consent
+          message asks about advertising instead. See the{' '}
           <Link href="/privacy" className="text-indigo-400 underline hover:text-indigo-300">
             privacy policy
           </Link>{' '}
