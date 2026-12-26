@@ -71,6 +71,8 @@ export default function Footer() {
           <div>
             <h4 className="text-white font-bold mb-6 tracking-wide">Free Tools</h4>
             <ul className="flex flex-col gap-3">
+              <FooterLink href="/tools/japanese-auto-captions">Japanese Auto Captions</FooterLink>
+              <FooterLink href="/tools/remove-filler-words">Remove Filler Words</FooterLink>
               <FooterLink href="/tools/tiktok-caption-generator">TikTok Caption Generator</FooterLink>
               <FooterLink href="/tools/youtube-shorts-maker">YouTube Shorts Maker</FooterLink>
               <FooterLink href="/tools/viral-hook-generator">Viral Hook Generator</FooterLink>

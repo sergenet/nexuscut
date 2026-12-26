@@ -1,8 +1,23 @@
+import type { Metadata } from 'next';
 import React from 'react';
 import Navigation from '@/components/Navigation';
 import Footer from '@/components/Footer';
 import Link from 'next/link';
 import { ArrowRight, Captions, Clock3, Crop, Download, Scissors } from 'lucide-react';
+
+export const metadata: Metadata = {
+  title: 'Free YouTube Shorts Maker & 9:16 Online Video Editor | NexusCut',
+  description:
+    'Create vertical 9:16 YouTube Shorts directly in your browser. Trim clips on a real timeline, generate word-by-word AI auto-captions, and export crisp MP4 videos for free.',
+  alternates: { canonical: 'https://nexuscut.io/tools/youtube-shorts-maker' },
+  openGraph: {
+    title: 'Free YouTube Shorts Maker & 9:16 Online Video Editor | NexusCut',
+    description:
+      'Open a pre-configured 9:16 YouTube Shorts canvas in your browser, add word-by-word AI captions, trim on a real timeline, and export MP4 in minutes.',
+    url: 'https://nexuscut.io/tools/youtube-shorts-maker',
+    type: 'website',
+  },
+};
 
 const steps = [
   { icon: Crop, title: 'Start in the right format', text: 'Open the editor with a vertical 9:16 canvas already selected for YouTube Shorts.' },
